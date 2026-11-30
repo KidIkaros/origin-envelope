@@ -1,0 +1,17 @@
+[package]
+name = "origin-envelope"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Versioned, downgrade-resistant detached-proof envelope over arbitrary byte streams (v1 detached-proof slice of the OriginEnvelope design)."
+
+[dependencies]
+origin-crypto-sdk.workspace = true
+blake3.workspace = true
+sha3.workspace = true
+hex.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

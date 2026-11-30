@@ -1,0 +1,10 @@
+/home/ikaaros/Coding/Gold/origin-envelope/target/debug/deps/module_lattice-788111929895e724.d: /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/lib.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/algebra.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/encoding.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/maybe_box.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/truncate.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/../README.md
+
+/home/ikaaros/Coding/Gold/origin-envelope/target/debug/deps/libmodule_lattice-788111929895e724.rmeta: /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/lib.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/algebra.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/encoding.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/maybe_box.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/truncate.rs /home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/../README.md
+
+/home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/lib.rs:
+/home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/algebra.rs:
+/home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/encoding.rs:
+/home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/maybe_box.rs:
+/home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/truncate.rs:
+/home/ikaaros/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/module-lattice-0.2.4/src/../README.md:

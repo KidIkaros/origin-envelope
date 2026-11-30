@@ -1,0 +1,22 @@
+[package]
+name = "origin-notary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pre-Collapse Re-Notarization CLI: dual-hash Merkle checkpoints over file manifests, sealed with OriginEnvelope detached proofs (Ed25519 + Falcon-1024 + SLH-DSA)."
+
+[[bin]]
+name = "origin-notary"
+path = "src/main.rs"
+
+[dependencies]
+origin-envelope = { path = "../origin-envelope" }
+origin-crypto-sdk.workspace = true
+blake3.workspace = true
+sha3.workspace = true
+hex.workspace = true
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+walkdir = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
