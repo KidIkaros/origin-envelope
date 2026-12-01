@@ -155,7 +155,11 @@ fn insert_file(
     path: &Path,
     root: &Path,
 ) -> Result<(), String> {
-    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
+    let mut rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
+    if rel.is_empty() {
+        // Recording a bare file: the path equals the root, so use its name.
+        rel = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    }
     let (size, sha3, blake) = dual_digest_file(path)?;
     map.insert(rel.clone(), FileEntry { path: rel, size, sha3, blake3: blake });
     Ok(())
@@ -307,8 +311,14 @@ fn cmd_seal(manifest: &Path, key: &Path, context: &str, out_stem: &Path) -> Resu
     )
     .map_err(|e| format!("seal: {e}"))?;
 
-    let cp_path = out_stem.with_extension("checkpoint.json");
-    let proof_path = out_stem.with_extension("proof");
+    // Append, don't replace the extension: stems like "sdk-v0.8.0" would
+    // otherwise truncate to "sdk-v0.8" via with_extension().
+    let mut cp_os = out_stem.as_os_str().to_owned();
+    cp_os.push(".checkpoint.json");
+    let cp_path = PathBuf::from(cp_os);
+    let mut proof_os = out_stem.as_os_str().to_owned();
+    proof_os.push(".proof");
+    let proof_path = PathBuf::from(proof_os);
     fs::write(&cp_path, &checkpoint).map_err(|e| format!("write checkpoint: {e}"))?;
     fs::write(&proof_path, &proof).map_err(|e| format!("write proof: {e}"))?;
 
