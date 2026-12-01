@@ -25,33 +25,35 @@ still hold durable zero-custody archival proof. (See `docs/` of
 ## Quick start
 
 ```bash
-# 1. Digest your files (never modifies them; nothing is uploaded)
+# 1. Generate a passphrase-encrypted key (ORGB v2: Argon2id + XChaCha20-Poly1305)
+origin-notary keygen --out key.blob --tier standard
+
+# 2. Digest your files (never modifies them; nothing is uploaded)
 origin-notary record ~/contracts --out manifest.json
 
-# 2. Seal a Merkle checkpoint (one key controls both signature families)
-echo "<64-hex-char-seed>" > seed.hex
-origin-notary seal --manifest manifest.json --key seed.hex \
+# 3. Seal a Merkle checkpoint (one key controls both signature families)
+origin-notary seal --manifest manifest.json --key key.blob \
   --context "contracts-2026" --out c1
 # → c1.checkpoint.json + c1.proof (armored) + printed root hash
 
-# 3. Export the PUBLIC key bundle — give this to whoever must verify.
-#    It contains no secrets; verification needs NO seed.
-origin-notary export-key --key seed.hex --out pubkey.json
+# 4. Export the PUBLIC key bundle — give this to whoever must verify.
+#    It contains no secrets; verification needs NO passphrase, NO key.
+origin-notary export-key --key key.blob --out pubkey.json
 
-# 4. Anchor the root externally — this is what makes time provable later
+# 5. Anchor the root externally — this is what makes time provable later
 git commit --allow-empty -m "origin-notary root: sha3:<…> blake3:<…>"
 #   (or DNS TXT, or a transparency log)
 
-# 5. Verify fully offline — third party needs only the PUBLIC bundle
+# 6. Verify fully offline — third party needs only the PUBLIC bundle
 origin-notary verify --manifest manifest.json \
   --checkpoint c1.checkpoint.json --proof c1.proof --pubkey pubkey.json --files ~/contracts
 
-# 6. Prove ONE file was in the checkpoint — self-contained receipt embeds
+# 7. Prove ONE file was in the checkpoint — self-contained receipt embeds
 #    the checkpoint, the envelope proof, and the public bundle
 origin-notary prove --manifest manifest.json --checkpoint c1.checkpoint.json \
-  --proof c1.proof --key seed.hex --file contract-42.pdf --out receipt.json
+  --proof c1.proof --key key.blob --file contract-42.pdf --out receipt.json
 
-# 7. Anyone verifies the receipt — no manifest, no checkpoint files, no seed
+# 8. Anyone verifies the receipt — no manifest, no checkpoint files, no key
 origin-notary verify-proof --receipt receipt.json --pubkey pubkey.json \
   --file contract-42.pdf
 ```

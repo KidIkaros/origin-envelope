@@ -21,6 +21,7 @@ use blake3::Hasher as Blake3;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use origin_crypto_sdk::pqc::slhdsa;
+use origin_crypto_sdk::prelude::MemoryTier;
 use sha3::{Digest, Sha3_256};
 
 use origin_envelope::{SigningIdentity, SignerPublicKeys, TrustPolicy};
@@ -37,6 +38,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Generate a new notary key as a passphrase-encrypted blob (ORGB v2,
+    /// Argon2id + XChaCha20-Poly1305). This is the recommended key format;
+    /// raw hex seed files are legacy.
+    Keygen {
+        /// Where to write the encrypted key blob.
+        #[arg(short, long, default_value = "key.blob")]
+        out: PathBuf,
+        /// Argon2id memory tier: nano (8 MiB) | standard (64 MiB) | sovereign (256 MiB).
+        #[arg(short, long, default_value = "standard")]
+        tier: String,
+        /// Read the passphrase from this file instead of a hidden prompt.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
     /// Digest files/directories into a manifest (never modifies originals).
     Record {
         /// Files or directories to record.
@@ -51,9 +66,14 @@ enum Cmd {
         /// Manifest produced by `record`.
         #[arg(short, long)]
         manifest: PathBuf,
-        /// 32-byte signing seed as a hex file (64 hex chars).
+        /// Key file: an encrypted key blob (from `keygen`) or a legacy raw
+        /// 32-byte hex seed file.
         #[arg(short, long)]
         key: PathBuf,
+        /// Read the key passphrase from this file instead of a hidden prompt
+        /// (encrypted blobs only).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         /// Human-readable context bound into the proof (e.g. "contracts-2026").
         #[arg(short, long, default_value = "")]
         context: String,
@@ -71,9 +91,14 @@ enum Cmd {
         checkpoint: PathBuf,
         #[arg(short, long)]
         proof: PathBuf,
-        /// Sealer's 32-byte seed as a hex file (derives the public bundle).
+        /// Sealer's key file (encrypted blob or legacy hex seed) — derives
+        /// the public bundle.
         #[arg(short, long, conflicts_with = "pubkey")]
         key: Option<PathBuf>,
+        /// Read the key passphrase from this file instead of a hidden prompt
+        /// (encrypted blobs only).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         /// Public-key bundle from `export-key` — safe to hold, enables
         /// verification without any secret material.
         #[arg(long, conflicts_with = "key")]
@@ -89,6 +114,10 @@ enum Cmd {
     ExportKey {
         #[arg(short, long)]
         key: PathBuf,
+        /// Read the key passphrase from this file instead of a hidden prompt
+        /// (encrypted blobs only).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         #[arg(short, long, default_value = "pubkey.json")]
         out: PathBuf,
     },
@@ -105,6 +134,10 @@ enum Cmd {
         proof: PathBuf,
         #[arg(short, long)]
         key: PathBuf,
+        /// Read the key passphrase from this file instead of a hidden prompt
+        /// (encrypted blobs only).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         /// The file to prove (path as recorded in the manifest).
         #[arg(long)]
         file: String,
@@ -133,6 +166,11 @@ enum Cmd {
 }
 
 fn main() {
+    // Piping to `head` etc. must not panic on EPIPE; restore default SIGPIPE.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     if let Err(e) = run(cli.cmd) {
         eprintln!("error: {e}");
@@ -142,14 +180,29 @@ fn main() {
 
 fn run(cmd: Cmd) -> Result<(), String> {
     match cmd {
-        Cmd::Record { paths, out } => cmd_record(&paths, &out),
-        Cmd::Seal { manifest, key, context, out } => cmd_seal(&manifest, &key, &context, &out),
-        Cmd::Verify { manifest, checkpoint, proof, key, pubkey, files } => {
-            cmd_verify(&manifest, &checkpoint, &proof, key, pubkey, files.flatten())
+        Cmd::Keygen { out, tier, passphrase_file } => {
+            cmd_keygen(&out, &tier, passphrase_file.as_deref())
         }
-        Cmd::ExportKey { key, out } => cmd_export_key(&key, &out),
-        Cmd::Prove { manifest, checkpoint, proof, key, file, out } => {
-            cmd_prove(&manifest, &checkpoint, &proof, &key, &file, &out)
+        Cmd::Record { paths, out } => cmd_record(&paths, &out),
+        Cmd::Seal { manifest, key, passphrase_file, context, out } => {
+            cmd_seal(&manifest, &key, passphrase_file.as_deref(), &context, &out)
+        }
+        Cmd::Verify { manifest, checkpoint, proof, key, passphrase_file, pubkey, files } => {
+            cmd_verify(
+                &manifest,
+                &checkpoint,
+                &proof,
+                key,
+                passphrase_file.as_deref(),
+                pubkey,
+                files.flatten(),
+            )
+        }
+        Cmd::ExportKey { key, passphrase_file, out } => {
+            cmd_export_key(&key, passphrase_file.as_deref(), &out)
+        }
+        Cmd::Prove { manifest, checkpoint, proof, key, passphrase_file, file, out } => {
+            cmd_prove(&manifest, &checkpoint, &proof, &key, passphrase_file.as_deref(), &file, &out)
         }
         Cmd::VerifyProof { receipt, pubkey, file } => {
             cmd_verify_proof(&receipt, pubkey, file)
@@ -384,10 +437,76 @@ fn fold_path(mut node: Node, steps: &[MerkleStep]) -> Node {
 
 // ── Commands ─────────────────────────────────────────────────────────────
 
-fn load_seed(key: &Path) -> Result<[u8; 32], String> {
-    let text = fs::read_to_string(key).map_err(|e| format!("cannot read key: {e}"))?;
-    let bytes = hex::decode(text.trim()).map_err(|_| "key file is not hex".to_string())?;
-    bytes.try_into().map_err(|_| "key must be exactly 64 hex chars (32 bytes)".to_string())
+/// Load the 32-byte seed from a key file. Two formats:
+/// - ORGB v2 encrypted blob (from `keygen`) — requires a passphrase
+///   (`--passphrase-file` or a hidden prompt).
+/// - Legacy raw 64-hex-char seed file — works but is deprecated; a warning
+///   is printed because plaintext keys at rest undermine the custody story.
+fn load_seed_with_passphrase(key: &Path, passphrase_file: Option<&Path>) -> Result<[u8; 32], String> {
+    let raw = fs::read(key).map_err(|e| format!("cannot read key: {e}"))?;
+    if raw.len() >= 4 && &raw[..4] == b"ORGB" {
+        let passphrase = resolve_passphrase(passphrase_file)?;
+        origin_crypto_sdk::blob::recover_seed(&raw, passphrase.as_bytes(), MemoryTier::Standard)
+            .map_err(|_| {
+                "could not open the encrypted key: wrong passphrase or corrupted blob".to_string()
+            })
+    } else {
+        println!("WARNING: key file is a RAW HEX SEED (unencrypted at rest).");
+        println!("  Generate an encrypted key instead: origin-notary keygen --out key.blob");
+        let text = String::from_utf8(raw).map_err(|_| "key file is not UTF-8".to_string())?;
+        let bytes = hex::decode(text.trim()).map_err(|_| "key file is not hex".to_string())?;
+        bytes.try_into().map_err(|_| "key must be exactly 64 hex chars (32 bytes)".to_string())
+    }
+}
+
+fn resolve_passphrase(passphrase_file: Option<&Path>) -> Result<String, String> {
+    if let Some(p) = passphrase_file {
+        let text = fs::read_to_string(p).map_err(|e| format!("cannot read passphrase file: {e}"))?;
+        // Trailing newline is tolerated; interior content is verbatim.
+        Ok(text.trim_end_matches(['\n', '\r']).to_string())
+    } else {
+        rpassword::prompt_password("Key passphrase: ")
+            .map_err(|e| format!("passphrase prompt failed: {e}"))
+    }
+}
+
+fn parse_tier(s: &str) -> Result<MemoryTier, String> {
+    match s {
+        "nano" => Ok(MemoryTier::Nano),
+        "standard" => Ok(MemoryTier::Standard),
+        "sovereign" => Ok(MemoryTier::Sovereign),
+        other => Err(format!("unknown tier '{other}' (nano | standard | sovereign)")),
+    }
+}
+
+fn cmd_keygen(out: &Path, tier: &str, passphrase_file: Option<&Path>) -> Result<(), String> {
+    let tier = parse_tier(tier)?;
+    let passphrase = if let Some(p) = passphrase_file {
+        let text = fs::read_to_string(p).map_err(|e| format!("cannot read passphrase file: {e}"))?;
+        text.trim_end_matches(['\n', '\r']).to_string()
+    } else {
+        let pw = rpassword::prompt_password("New key passphrase: ")
+            .map_err(|e| format!("passphrase prompt failed: {e}"))?;
+        if pw.len() < 8 {
+            return Err("passphrase must be at least 8 characters".into());
+        }
+        let confirm = rpassword::prompt_password("Confirm passphrase: ")
+            .map_err(|e| format!("passphrase prompt failed: {e}"))?;
+        if pw != confirm {
+            return Err("passphrases do not match".into());
+        }
+        pw
+    };
+    if out.exists() {
+        return Err(format!("refusing to overwrite existing key: {}", out.display()));
+    }
+    let blob = origin_crypto_sdk::blob::create_blob(passphrase.as_bytes(), tier, None)
+        .map_err(|e| format!("key generation failed: {e:?}"))?;
+    fs::write(out, &blob).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("encrypted key written → {} ({} bytes, Argon2id {:?} tier)", out.display(), blob.len(), tier);
+    println!("BACK THIS FILE UP SECURELY — losing it means losing every checkpoint sealed with it.");
+    println!("Share only the public bundle: origin-notary export-key --key {} --out pubkey.json", out.display());
+    Ok(())
 }
 
 /// Deterministically derive the SLH-DSA subkey from the master seed so one
@@ -422,11 +541,12 @@ fn pubkey_bundle_json(seed: &[u8; 32]) -> Result<String, String> {
 /// seed file. Exactly one must be present.
 fn load_signer_pks(
     key: Option<&Path>,
+    passphrase_file: Option<&Path>,
     pubkey: Option<&Path>,
 ) -> Result<SignerPublicKeys, String> {
     match (key, pubkey) {
         (Some(k), None) => {
-            let seed = load_seed(k)?;
+            let seed = load_seed_with_passphrase(k, passphrase_file)?;
             let identity = SigningIdentity::from_seed(&seed, "origin-notary")
                 .map_err(|e| format!("identity: {e}"))?;
             let (slh_pk, _sk) = slh_keypair_from(&seed)?;
@@ -464,8 +584,8 @@ fn bundle_text_for_pinning(text: &str) -> String {
     text.trim().to_string()
 }
 
-fn cmd_export_key(key: &Path, out: &Path) -> Result<(), String> {
-    let seed = load_seed(key)?;
+fn cmd_export_key(key: &Path, passphrase_file: Option<&Path>, out: &Path) -> Result<(), String> {
+    let seed = load_seed_with_passphrase(key, passphrase_file)?;
     let json = pubkey_bundle_json(&seed)?;
     fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!("public-key bundle written → {} (safe to share — no secrets inside)", out.display());
@@ -480,12 +600,18 @@ fn cmd_record(paths: &[PathBuf], out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_seal(manifest: &Path, key: &Path, context: &str, out_stem: &Path) -> Result<(), String> {
+fn cmd_seal(
+    manifest: &Path,
+    key: &Path,
+    passphrase_file: Option<&Path>,
+    context: &str,
+    out_stem: &Path,
+) -> Result<(), String> {
     let text = fs::read_to_string(manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
     let files = manifest_from_json(&text)?;
     let root = merkle_root(&files)?;
 
-    let seed = load_seed(key)?;
+    let seed = load_seed_with_passphrase(key, passphrase_file)?;
     let identity = SigningIdentity::from_seed(&seed, "origin-notary")
         .map_err(|e| format!("identity: {e}"))?;
     let (_slh_pk, slh_sk) = slh_keypair_from(&seed)?;
@@ -535,6 +661,7 @@ fn cmd_verify(
     checkpoint: &Path,
     proof: &Path,
     key: Option<PathBuf>,
+    passphrase_file: Option<&Path>,
     pubkey: Option<PathBuf>,
     files_root: Option<PathBuf>,
 ) -> Result<(), String> {
@@ -543,7 +670,7 @@ fn cmd_verify(
     )?;
     let cp_bytes = fs::read(checkpoint).map_err(|e| format!("cannot read checkpoint: {e}"))?;
     let proof_bytes = fs::read(proof).map_err(|e| format!("cannot read proof: {e}"))?;
-    let pks = load_signer_pks(key.as_deref(), pubkey.as_deref())?;
+    let pks = load_signer_pks(key.as_deref(), passphrase_file, pubkey.as_deref())?;
 
     // 1. Envelope: proof must verify against the checkpoint bytes as payload.
     //    The bound context lives inside the checkpoint itself (public metadata).
@@ -633,6 +760,7 @@ fn cmd_prove(
     checkpoint: &Path,
     proof: &Path,
     key: &Path,
+    passphrase_file: Option<&Path>,
     file: &str,
     out: &Path,
 ) -> Result<(), String> {
@@ -641,7 +769,7 @@ fn cmd_prove(
     )?;
     let cp_bytes = fs::read(checkpoint).map_err(|e| format!("cannot read checkpoint: {e}"))?;
     let proof_bytes = fs::read(proof).map_err(|e| format!("cannot read proof: {e}"))?;
-    let seed = load_seed(key)?;
+    let seed = load_seed_with_passphrase(key, passphrase_file)?;
 
     let entry = files
         .get(file)
