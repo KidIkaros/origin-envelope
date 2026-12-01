@@ -34,13 +34,26 @@ origin-notary seal --manifest manifest.json --key seed.hex \
   --context "contracts-2026" --out c1
 # → c1.checkpoint.json + c1.proof (armored) + printed root hash
 
-# 3. Anchor the root externally — this is what makes time provable later
+# 3. Export the PUBLIC key bundle — give this to whoever must verify.
+#    It contains no secrets; verification needs NO seed.
+origin-notary export-key --key seed.hex --out pubkey.json
+
+# 4. Anchor the root externally — this is what makes time provable later
 git commit --allow-empty -m "origin-notary root: sha3:<…> blake3:<…>"
 #   (or DNS TXT, or a transparency log)
 
-# 4. Verify fully offline, any time
+# 5. Verify fully offline — third party needs only the PUBLIC bundle
 origin-notary verify --manifest manifest.json \
-  --checkpoint c1.checkpoint.json --proof c1.proof --key seed.hex --files ~/contracts
+  --checkpoint c1.checkpoint.json --proof c1.proof --pubkey pubkey.json --files ~/contracts
+
+# 6. Prove ONE file was in the checkpoint — self-contained receipt embeds
+#    the checkpoint, the envelope proof, and the public bundle
+origin-notary prove --manifest manifest.json --checkpoint c1.checkpoint.json \
+  --proof c1.proof --key seed.hex --file contract-42.pdf --out receipt.json
+
+# 7. Anyone verifies the receipt — no manifest, no checkpoint files, no seed
+origin-notary verify-proof --receipt receipt.json --pubkey pubkey.json \
+  --file contract-42.pdf
 ```
 
 ## Honest boundaries (also printed by the tool)

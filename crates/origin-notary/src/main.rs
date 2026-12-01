@@ -62,7 +62,41 @@ enum Cmd {
         out: PathBuf,
     },
     /// Verify a checkpoint + proof against a manifest, fully offline.
+    /// Verification needs only PUBLIC key material: pass --pubkey, or --key
+    /// if you are the sealer (the public bundle is derived from it).
     Verify {
+        #[arg(short, long)]
+        manifest: PathBuf,
+        #[arg(short, long)]
+        checkpoint: PathBuf,
+        #[arg(short, long)]
+        proof: PathBuf,
+        /// Sealer's 32-byte seed as a hex file (derives the public bundle).
+        #[arg(short, long, conflicts_with = "pubkey")]
+        key: Option<PathBuf>,
+        /// Public-key bundle from `export-key` — safe to hold, enables
+        /// verification without any secret material.
+        #[arg(long, conflicts_with = "key")]
+        pubkey: Option<PathBuf>,
+        /// Also re-digest the local files and confirm they still match the
+        /// manifest. Paths resolve under this root (default: manifest paths
+        /// as recorded).
+        #[arg(long)]
+        files: Option<Option<PathBuf>>,
+    },
+    /// Export the public-key bundle for a key. Give this file to anyone who
+    /// should be able to VERIFY your checkpoints — it contains no secrets.
+    ExportKey {
+        #[arg(short, long)]
+        key: PathBuf,
+        #[arg(short, long, default_value = "pubkey.json")]
+        out: PathBuf,
+    },
+    /// Produce a per-file inclusion receipt: proves ONE file was in the
+    /// sealed checkpoint. Self-contained — embeds the checkpoint, the
+    /// armored envelope proof, and the public-key bundle, so a third party
+    /// can verify it with no other files.
+    Prove {
         #[arg(short, long)]
         manifest: PathBuf,
         #[arg(short, long)]
@@ -71,11 +105,24 @@ enum Cmd {
         proof: PathBuf,
         #[arg(short, long)]
         key: PathBuf,
-        /// Also re-digest the local files and confirm they still match the
-        /// manifest. Paths resolve under this root (default: manifest paths
-        /// as recorded).
+        /// The file to prove (path as recorded in the manifest).
         #[arg(long)]
-        files: Option<Option<PathBuf>>,
+        file: String,
+        #[arg(short, long, default_value = "receipt.json")]
+        out: PathBuf,
+    },
+    /// Verify a self-contained inclusion receipt. Optionally confirm the
+    /// file's current on-disk content still matches.
+    VerifyProof {
+        #[arg(short, long)]
+        receipt: PathBuf,
+        /// Pinned public-key bundle: if given, the receipt's embedded bundle
+        /// must match it exactly (protects against sealer substitution).
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        /// Current on-disk location of the file, to confirm content matches.
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// Print the checkpoint's Merkle root for external anchoring
     /// (git commit message, DNS TXT, transparency log).
@@ -97,8 +144,15 @@ fn run(cmd: Cmd) -> Result<(), String> {
     match cmd {
         Cmd::Record { paths, out } => cmd_record(&paths, &out),
         Cmd::Seal { manifest, key, context, out } => cmd_seal(&manifest, &key, &context, &out),
-        Cmd::Verify { manifest, checkpoint, proof, key, files } => {
-            cmd_verify(&manifest, &checkpoint, &proof, &key, files.flatten())
+        Cmd::Verify { manifest, checkpoint, proof, key, pubkey, files } => {
+            cmd_verify(&manifest, &checkpoint, &proof, key, pubkey, files.flatten())
+        }
+        Cmd::ExportKey { key, out } => cmd_export_key(&key, &out),
+        Cmd::Prove { manifest, checkpoint, proof, key, file, out } => {
+            cmd_prove(&manifest, &checkpoint, &proof, &key, &file, &out)
+        }
+        Cmd::VerifyProof { receipt, pubkey, file } => {
+            cmd_verify_proof(&receipt, pubkey, file)
         }
         Cmd::Anchor { checkpoint } => cmd_anchor(&checkpoint),
     }
@@ -221,9 +275,11 @@ struct Node {
 
 fn leaf_node(e: &FileEntry) -> Node {
     // Domain-separate leaves (0x00) from internal nodes (0x01) so a leaf can
-    // never be confused with a subtree commitment.
-    let mut b = Vec::with_capacity(1 + 64 + e.path.len());
+    // never be confused with a subtree commitment. Size is bound too, so
+    // receipt metadata cannot be tampered independently of content.
+    let mut b = Vec::with_capacity(1 + 8 + 64 + e.path.len());
     b.push(0x00);
+    b.extend_from_slice(&e.size.to_be_bytes());
     b.extend_from_slice(&e.sha3);
     b.extend_from_slice(&e.blake3);
     b.extend_from_slice(e.path.as_bytes());
@@ -241,17 +297,89 @@ fn internal_node(left: &Node, right: &Node) -> Node {
 }
 
 fn merkle_root(files: &BTreeMap<String, FileEntry>) -> Result<Node, String> {
+    build_tree(files).map(|(root, _)| root)
+}
+
+/// One step on a leaf's path to the root: the sibling node and which side
+/// it sits on relative to the current node.
+#[derive(Clone)]
+struct MerkleStep {
+    sibling: Node,
+    /// true = sibling is the RIGHT operand (current node is left).
+    sibling_is_right: bool,
+}
+
+/// Build the full tree, returning the root and, for each manifest leaf
+/// (in sorted file order), its inclusion path.
+fn build_tree(
+    files: &BTreeMap<String, FileEntry>,
+) -> Result<(Node, Vec<Vec<MerkleStep>>), String> {
+    build_tree_with_paths(files)
+}
+
+/// Full implementation used by build_tree; kept separate so the folding
+/// logic stays testable.
+fn build_tree_with_paths(
+    files: &BTreeMap<String, FileEntry>,
+) -> Result<(Node, Vec<Vec<MerkleStep>>), String> {
     if files.is_empty() {
         return Err("refusing to seal an empty manifest".into());
     }
     let mut level: Vec<Node> = files.values().map(leaf_node).collect();
+    // carry[node]: the leaves (original index + steps so far) grouped under
+    // that node. Every leaf under a node takes that node's sibling as its
+    // next step when the node is folded upward.
+    let mut carry: Vec<Vec<(usize, Vec<MerkleStep>)>> =
+        level.iter().enumerate().map(|(i, _)| vec![(i, Vec::new())]).collect();
+
     while level.len() > 1 {
         if level.len() % 2 == 1 {
-            level.push(*level.last().unwrap()); // duplicate last (Bitcoin-style)
+            level.push(*level.last().unwrap());
+            carry.push(Vec::new()); // duplicated node carries no original leaves
         }
-        level = level.chunks(2).map(|c| internal_node(&c[0], &c[1])).collect();
+        let mut next_level = Vec::with_capacity(level.len() / 2);
+        let mut next_carry = Vec::with_capacity(level.len() / 2);
+        for (j, pair) in level.chunks(2).enumerate() {
+            next_level.push(internal_node(&pair[0], &pair[1]));
+            let mut merged: Vec<(usize, Vec<MerkleStep>)> = carry[2 * j].clone();
+            for (_, steps) in merged.iter_mut() {
+                steps.push(MerkleStep { sibling: pair[1], sibling_is_right: true });
+            }
+            if 2 * j + 1 < level.len() {
+                for (idx, steps) in carry[2 * j + 1].clone() {
+                    let mut steps = steps;
+                    steps.push(MerkleStep { sibling: pair[0], sibling_is_right: false });
+                    merged.push((idx, steps));
+                }
+            }
+            next_carry.push(merged);
+        }
+        level = next_level;
+        carry = next_carry;
     }
-    Ok(level[0])
+
+    let mut paths = vec![Vec::new(); files.len()];
+    if let Some(entries) = carry.first() {
+        for (idx, steps) in entries {
+            if *idx < paths.len() {
+                paths[*idx] = steps.clone();
+            }
+        }
+    }
+    Ok((level[0], paths))
+}
+
+/// Fold a leaf and its sibling path up to the root.
+#[cfg(test)]
+fn fold_path(mut node: Node, steps: &[MerkleStep]) -> Node {
+    for step in steps {
+        node = if step.sibling_is_right {
+            internal_node(&node, &step.sibling)
+        } else {
+            internal_node(&step.sibling, &node)
+        };
+    }
+    node
 }
 
 // ── Commands ─────────────────────────────────────────────────────────────
@@ -270,6 +398,78 @@ fn slh_keypair_from(seed: &[u8; 32]) -> Result<(slhdsa::SlhDsaPublicKey, slhdsa:
     h.update(seed);
     let sub = *h.finalize().as_bytes();
     slhdsa::generate_keypair_from_seed(&sub).map_err(|e| format!("SLH-DSA keygen: {e:?}"))
+}
+
+// ── Public-key bundle ────────────────────────────────────────────────────
+
+const PUBKEY_FORMAT: &str = "origin-notary-pubkey-v1";
+
+/// Build the public-key bundle JSON for a seed. Contains NO secret material.
+fn pubkey_bundle_json(seed: &[u8; 32]) -> Result<String, String> {
+    let identity = SigningIdentity::from_seed(seed, "origin-notary")
+        .map_err(|e| format!("identity: {e}"))?;
+    let (slh_pk, _sk) = slh_keypair_from(seed)?;
+    Ok(format!(
+        "{{\"format\":\"{}\",\"domain\":\"origin-notary\",\"ed25519_pk\":\"{}\",\"falcon1024_pk\":\"{}\",\"slh_dsa_pk\":\"{}\"}}",
+        PUBKEY_FORMAT,
+        hex::encode(identity.ed25519_pk()),
+        hex::encode(identity.falcon_pk()),
+        hex::encode(slh_pk.as_bytes()),
+    ))
+}
+
+/// Load a `SignerPublicKeys` from a bundle JSON file, or derive it from a
+/// seed file. Exactly one must be present.
+fn load_signer_pks(
+    key: Option<&Path>,
+    pubkey: Option<&Path>,
+) -> Result<SignerPublicKeys, String> {
+    match (key, pubkey) {
+        (Some(k), None) => {
+            let seed = load_seed(k)?;
+            let identity = SigningIdentity::from_seed(&seed, "origin-notary")
+                .map_err(|e| format!("identity: {e}"))?;
+            let (slh_pk, _sk) = slh_keypair_from(&seed)?;
+            Ok(SignerPublicKeys::from_identity(&identity).with_slh_pk(slh_pk))
+        }
+        (None, Some(p)) => {
+            let text = fs::read_to_string(p).map_err(|e| format!("cannot read pubkey bundle: {e}"))?;
+            parse_pubkey_bundle(&text)
+        }
+        _ => Err("provide exactly one of --key or --pubkey".into()),
+    }
+}
+
+fn parse_pubkey_bundle(text: &str) -> Result<SignerPublicKeys, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("pubkey bundle is not valid JSON: {e}"))?;
+    if v["format"] != PUBKEY_FORMAT {
+        return Err("pubkey bundle format tag mismatch".into());
+    }
+    let ed = hex::decode(v["ed25519_pk"].as_str().ok_or("missing ed25519_pk")?)
+        .map_err(|_| "ed25519_pk is not hex")?;
+    let ed_pk: [u8; 32] = ed.try_into().map_err(|_| "ed25519_pk is not 32 bytes")?;
+    let falcon = hex::decode(v["falcon1024_pk"].as_str().ok_or("missing falcon1024_pk")?)
+        .map_err(|_| "falcon1024_pk is not hex")?;
+    let slh = hex::decode(v["slh_dsa_pk"].as_str().ok_or("missing slh_dsa_pk")?)
+        .map_err(|_| "slh_dsa_pk is not hex")?;
+    let slh_pk = slhdsa::SlhDsaPublicKey::from_bytes(&slh)
+        .map_err(|_| "slh_dsa_pk is invalid")?;
+    Ok(SignerPublicKeys { ed25519_pk: ed_pk, falcon_pk: falcon, slh_pk: Some(slh_pk) })
+}
+
+/// Canonical bytes of a bundle (for receipt pinning comparison): the exact
+/// file text, trimmed.
+fn bundle_text_for_pinning(text: &str) -> String {
+    text.trim().to_string()
+}
+
+fn cmd_export_key(key: &Path, out: &Path) -> Result<(), String> {
+    let seed = load_seed(key)?;
+    let json = pubkey_bundle_json(&seed)?;
+    fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("public-key bundle written → {} (safe to share — no secrets inside)", out.display());
+    Ok(())
 }
 
 fn cmd_record(paths: &[PathBuf], out: &Path) -> Result<(), String> {
@@ -334,7 +534,8 @@ fn cmd_verify(
     manifest: &Path,
     checkpoint: &Path,
     proof: &Path,
-    key: &Path,
+    key: Option<PathBuf>,
+    pubkey: Option<PathBuf>,
     files_root: Option<PathBuf>,
 ) -> Result<(), String> {
     let files = manifest_from_json(
@@ -342,11 +543,7 @@ fn cmd_verify(
     )?;
     let cp_bytes = fs::read(checkpoint).map_err(|e| format!("cannot read checkpoint: {e}"))?;
     let proof_bytes = fs::read(proof).map_err(|e| format!("cannot read proof: {e}"))?;
-    let seed = load_seed(key)?;
-    let identity = SigningIdentity::from_seed(&seed, "origin-notary")
-        .map_err(|e| format!("identity: {e}"))?;
-    let (slh_pk, _slh_sk) = slh_keypair_from(&seed)?;
-    let pks = SignerPublicKeys::from_identity(&identity).with_slh_pk(slh_pk);
+    let pks = load_signer_pks(key.as_deref(), pubkey.as_deref())?;
 
     // 1. Envelope: proof must verify against the checkpoint bytes as payload.
     //    The bound context lives inside the checkpoint itself (public metadata).
@@ -427,6 +624,185 @@ fn cmd_verify(
     Ok(())
 }
 
+// ── Inclusion receipts ───────────────────────────────────────────────────
+
+const RECEIPT_FORMAT: &str = "origin-notary-receipt-v1";
+
+fn cmd_prove(
+    manifest: &Path,
+    checkpoint: &Path,
+    proof: &Path,
+    key: &Path,
+    file: &str,
+    out: &Path,
+) -> Result<(), String> {
+    let files = manifest_from_json(
+        &fs::read_to_string(manifest).map_err(|e| format!("cannot read manifest: {e}"))?,
+    )?;
+    let cp_bytes = fs::read(checkpoint).map_err(|e| format!("cannot read checkpoint: {e}"))?;
+    let proof_bytes = fs::read(proof).map_err(|e| format!("cannot read proof: {e}"))?;
+    let seed = load_seed(key)?;
+
+    let entry = files
+        .get(file)
+        .ok_or_else(|| format!("file '{file}' is not in the manifest"))?;
+
+    // Sanity: the checkpoint must match this manifest before we issue receipts.
+    let root = merkle_root(&files)?;
+    let v: serde_json::Value = serde_json::from_slice(&cp_bytes)
+        .map_err(|e| format!("checkpoint is not valid JSON: {e}"))?;
+    if hex::encode(root.sha3) != v["root_sha3_256"].as_str().unwrap_or("")
+        || hex::encode(root.blake) != v["root_blake3"].as_str().unwrap_or("")
+    {
+        return Err("manifest does not match the sealed checkpoint".into());
+    }
+
+    let (_, paths) = build_tree(&files)?;
+    let idx = files.values().position(|e| e.path == *file).unwrap();
+    let steps = &paths[idx];
+
+    let pubkey_text = pubkey_bundle_json(&seed)?;
+
+    let mut receipt = String::from("{\"format\":\"");
+    receipt.push_str(RECEIPT_FORMAT);
+    let _ = write!(
+        receipt,
+        "\",\"file\":{{\"path\":{},\"size\":{},\"sha3_256\":\"{}\",\"blake3\":\"{}\"}},\"merkle_path\":[",
+        json_str(&entry.path),
+        entry.size,
+        hex::encode(entry.sha3),
+        hex::encode(entry.blake3)
+    );
+    for (i, step) in steps.iter().enumerate() {
+        if i > 0 {
+            receipt.push(',');
+        }
+        let _ = write!(
+            receipt,
+            "{{\"sha3\":\"{}\",\"blake3\":\"{}\",\"side\":\"{}\"}}",
+            hex::encode(step.sibling.sha3),
+            hex::encode(step.sibling.blake),
+            if step.sibling_is_right { "right" } else { "left" }
+        );
+    }
+    let _ = write!(
+        receipt,
+        "],\"checkpoint\":{},\"proof\":{},\"pubkey_bundle\":{}}}",
+        json_str(&String::from_utf8_lossy(&cp_bytes)),
+        json_str(&String::from_utf8_lossy(&proof_bytes)),
+        json_str(&pubkey_text),
+    );
+
+    fs::write(out, &receipt).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!(
+        "receipt written → {} (self-contained: a third party can verify it with nothing else)",
+        out.display()
+    );
+    Ok(())
+}
+
+fn cmd_verify_proof(
+    receipt: &Path,
+    pubkey_pin: Option<PathBuf>,
+    file_on_disk: Option<PathBuf>,
+) -> Result<(), String> {
+    let text = fs::read_to_string(receipt).map_err(|e| format!("cannot read receipt: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("receipt is not valid JSON: {e}"))?;
+    if v["format"] != RECEIPT_FORMAT {
+        return Err("receipt format tag mismatch".into());
+    }
+
+    // 1. Rebuild the leaf from the receipt's file entry.
+    let f = &v["file"];
+    let entry = FileEntry {
+        path: f["path"].as_str().ok_or("receipt missing file.path")?.to_string(),
+        size: f["size"].as_u64().ok_or("receipt missing file.size")?,
+        sha3: hex_decode32(f["sha3_256"].as_str().ok_or("missing sha3_256")?, "sha3_256")?,
+        blake3: hex_decode32(f["blake3"].as_str().ok_or("missing blake3")?, "blake3")?,
+    };
+    let leaf = leaf_node(&entry);
+
+    // 2. Fold the merkle path up to the root.
+    let mut node = leaf;
+    let mut steps = 0usize;
+    for step in v["merkle_path"].as_array().ok_or("receipt missing merkle_path")? {
+        let sha3 = hex::decode(step["sha3"].as_str().ok_or("step missing sha3")?)
+            .map_err(|_| "step sha3 not hex")?;
+        let blake = hex::decode(step["blake3"].as_str().ok_or("step missing blake3")?)
+            .map_err(|_| "step blake3 not hex")?;
+        let sibling = Node {
+            sha3: sha3.try_into().map_err(|_| "step sha3 not 32 bytes")?,
+            blake: blake.try_into().map_err(|_| "step blake3 not 32 bytes")?,
+        };
+        let side = step["side"].as_str().ok_or("step missing side")?;
+        node = match side {
+            "right" => internal_node(&node, &sibling),
+            "left" => internal_node(&sibling, &node),
+            _ => return Err("step side must be 'left' or 'right'".into()),
+        };
+        steps += 1;
+    }
+
+    // 3. Compare against the embedded checkpoint's root.
+    let cp_str = v["checkpoint"].as_str().ok_or("receipt missing checkpoint")?;
+    let cp: serde_json::Value = serde_json::from_str(cp_str)
+        .map_err(|e| format!("embedded checkpoint is not valid JSON: {e}"))?;
+    if cp["format"] != CHECKPOINT_FORMAT {
+        return Err("embedded checkpoint format tag mismatch".into());
+    }
+    let root_ok = hex::encode(node.sha3) == cp["root_sha3_256"].as_str().unwrap_or("")
+        && hex::encode(node.blake) == cp["root_blake3"].as_str().unwrap_or("");
+    if !root_ok {
+        return Err("MERKLE PATH DOES NOT REACH THE CHECKPOINT ROOT".into());
+    }
+
+    // 4. Verify the envelope proof over the checkpoint bytes. Public keys
+    //    come from the receipt's embedded bundle — pinned --pubkey must match.
+    let embedded_bundle = v["pubkey_bundle"].as_str().ok_or("receipt missing pubkey_bundle")?;
+    let pks = parse_pubkey_bundle(embedded_bundle)?;
+    if let Some(pin_path) = pubkey_pin {
+        let pin_text = fs::read_to_string(&pin_path)
+            .map_err(|e| format!("cannot read pinned pubkey: {e}"))?;
+        if bundle_text_for_pinning(embedded_bundle) != bundle_text_for_pinning(&pin_text) {
+            return Err("PUBKEY MISMATCH: receipt bundle does not match the pinned bundle".into());
+        }
+    }
+    let proof_str = v["proof"].as_str().ok_or("receipt missing proof")?;
+    origin_envelope::verify_detached(
+        &mut &cp_str.as_bytes()[..],
+        proof_str.as_bytes(),
+        cp["context"].as_str().unwrap_or("").as_bytes(),
+        TrustPolicy::ArchivalRoot,
+        &pks,
+    )
+    .map_err(|e| format!("EMBEDDED PROOF DOES NOT VERIFY: {e}"))?;
+
+    println!("OK");
+    println!("  file:    {} ({} bytes)", entry.path, entry.size);
+    println!("  sha3:    {}", hex::encode(entry.sha3));
+    println!("  blake3:  {}", hex::encode(entry.blake3));
+    println!("  merkle:  {steps} step(s) → checkpoint root verified");
+    println!("  proof:   Ed25519+Falcon-1024 + SLH-DSA verified (ArchivalRoot policy)");
+
+    // 5. Optional: confirm current on-disk content matches the receipt.
+    if let Some(p) = file_on_disk {
+        match dual_digest_file(&p) {
+            Ok((size, sha3, blake))
+                if size == entry.size && sha3 == entry.sha3 && blake == entry.blake3 =>
+            {
+                println!("  on-disk: {} matches the receipt", p.display());
+            }
+            Ok(_) => {
+                println!("  on-disk: {} DRIFTED — current content differs from the receipt", p.display());
+                exit(2);
+            }
+            Err(e) => return Err(format!("on-disk {}: {e}", p.display())),
+        }
+    }
+    Ok(())
+}
+
 /// Extract the sealed `context` field from checkpoint bytes without trusting
 /// any other field (everything else is checked after verification).
 fn v_context_of(cp_bytes: &[u8]) -> Result<String, String> {
@@ -444,4 +820,45 @@ fn cmd_anchor(checkpoint: &Path) -> Result<(), String> {
     let blake = v["root_blake3"].as_str().ok_or("checkpoint missing root_blake3")?;
     println!("origin-notary root: sha3:{sha3} blake3:{blake}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(n: usize) -> BTreeMap<String, FileEntry> {
+        let mut m = BTreeMap::new();
+        for i in 0..n {
+            let p = format!("file{i:04}.txt");
+            let data = format!("data {i}");
+            m.insert(
+                p.clone(),
+                FileEntry {
+                    path: p,
+                    size: data.len() as u64,
+                    sha3: Sha3_256::digest(data.as_bytes()).into(),
+                    blake3: *Blake3::new().update(data.as_bytes()).finalize().as_bytes(),
+                },
+            );
+        }
+        m
+    }
+
+    #[test]
+    fn tree_paths_reach_root() {
+        for n in 1..=9usize {
+            let files = sample(n);
+            let (root, paths) = build_tree(&files).unwrap();
+            assert_eq!(paths.len(), n);
+            assert_eq!(merkle_root(&files).unwrap(), root, "n={n}");
+            for (e, steps) in files.values().zip(paths.iter()) {
+                let reached = fold_path(leaf_node(e), steps);
+                assert_eq!(reached, root, "leaf {} failed at n={n}", e.path);
+                // Tampered leaf must NOT reach the same root.
+                let mut bad = e.clone();
+                bad.size += 1;
+                assert_ne!(fold_path(leaf_node(&bad), steps), root, "n={n}");
+            }
+        }
+    }
 }
