@@ -1,0 +1,13 @@
+[package]
+name = "origin-identity-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Thin filesystem persistence adapter (~/.origin/) for origin-identity."
+
+[dependencies]
+origin-identity.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

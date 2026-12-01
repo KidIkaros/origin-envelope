@@ -1,0 +1,14 @@
+[package]
+name = "origin-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure, zero-I/O cryptographic policy engine (algorithm suite lattice, evidence tiers, anti-monoculture family requirements) shared across the Origin stack."
+
+[features]
+# Included so Layer 1/3 callers can enable `--features wasm` uniformly.
+wasm = []
+
+[dev-dependencies]
+proptest.workspace = true

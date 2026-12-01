@@ -34,6 +34,13 @@ use origin_crypto_sdk::pqc::slhdsa;
 use origin_crypto_sdk::signing::hybrid::{Ed25519Falcon1024, HybridSigningKeyBundle};
 use sha3::{Digest as _, Sha3_256};
 
+pub mod sealed;
+pub use sealed::{
+    open, seal, ArchivalSignerKey, ArchivalVerifierKey, OpenedMetadata, RecipientPublicKey,
+    RecipientSecretKey, SealOptions, SealedReceipt, SealedSenderKeys, AEAD_CHACHA20_BLAKE3,
+    DEFAULT_CHUNK_SIZE, KIND_SEALED_PAYLOAD, MAX_CHUNK_SIZE, MAX_RECIPIENTS,
+};
+
 pub const MAGIC: &[u8; 4] = b"OENV";
 pub const FORMAT_VERSION: u8 = 0x01;
 pub const KIND_DETACHED_PROOF: u8 = 0x01;
@@ -41,12 +48,14 @@ pub const KIND_DETACHED_PROOF: u8 = 0x01;
 pub const SUITE_ED25519_FALCON1024: u16 = 0x0501;
 /// SLH-DSA hash-based leg (AlgorithmId 0x0405; SHAKE128f parameters).
 pub const SUITE_SLH_DSA: u16 = 0x0405;
+/// Compact SLH-DSA hash-based leg (AlgorithmId 0x0407; SHAKE128s parameters).
+pub const SUITE_SLH_DSA_128S: u16 = 0x0407;
 
 const SIGNING_LABEL: &[u8] = b"origin-envelope-detached-proof-v1";
 const ARMOR_BEGIN: &str = "-----BEGIN ORIGIN ENVELOPE-----";
 const ARMOR_END: &str = "-----END ORIGIN ENVELOPE-----";
-const MAX_LEG_SIG_BYTES: usize = 32 * 1024;
-const MAX_CONTEXT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_LEG_SIG_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 
 // ── Errors ───────────────────────────────────────────────────────────────
 
@@ -68,6 +77,8 @@ pub enum EnvelopeError {
     /// Policy refused the proof *before* any cryptographic work. These are
     /// structural (unknown suite, missing required family), not oracles.
     Policy(PolicyViolation),
+    /// Shared `origin-policy` refused the envelope suites or clock bounds.
+    PolicyRefused(origin_policy::PolicyViolation),
 }
 
 impl fmt::Display for EnvelopeError {
@@ -81,6 +92,7 @@ impl fmt::Display for EnvelopeError {
             Self::Signing(e) => write!(f, "signing failed: {e}"),
             Self::AuthenticationFailed => write!(f, "proof does not verify"),
             Self::Policy(p) => write!(f, "policy refused the proof: {p}"),
+            Self::PolicyRefused(p) => write!(f, "policy refused the envelope: {p}"),
         }
     }
 }
@@ -129,12 +141,15 @@ pub enum TrustPolicy {
 impl TrustPolicy {
     fn evaluate(&self, suites: &[u16]) -> Result<(), PolicyViolation> {
         for &s in suites {
-            if s != SUITE_ED25519_FALCON1024 && s != SUITE_SLH_DSA {
+            if s != SUITE_ED25519_FALCON1024 && s != SUITE_SLH_DSA && s != SUITE_SLH_DSA_128S {
                 // Fail closed on anything this build does not know.
                 return Err(PolicyViolation::UnsupportedAlgorithm(s));
             }
         }
-        if *self == TrustPolicy::ArchivalRoot && !suites.contains(&SUITE_SLH_DSA) {
+        if *self == TrustPolicy::ArchivalRoot
+            && !suites.contains(&SUITE_SLH_DSA)
+            && !suites.contains(&SUITE_SLH_DSA_128S)
+        {
             return Err(PolicyViolation::MissingRequiredFamily);
         }
         Ok(())
@@ -242,10 +257,38 @@ pub struct VerifiedMetadata {
 /// - `armor` wraps the proof in strict ASCII armor.
 ///
 /// The payload is streamed exactly once.
+/// Produce a detached proof over `payload` using either `SLH-DSA-128f` (`0x0405`)
+/// or compact `SLH-DSA-128s` (`0x0407`) as the optional archival hash-based leg.
+pub fn sign_detached_archival(
+    payload: &mut impl Read,
+    identity: &SigningIdentity,
+    archival: Option<ArchivalSignerKey<'_>>,
+    context: &[u8],
+    armor: bool,
+) -> Result<Vec<u8>, EnvelopeError> {
+    sign_detached_inner(payload, identity, archival, context, armor)
+}
+
 pub fn sign_detached(
     payload: &mut impl Read,
     identity: &SigningIdentity,
     slh_root: Option<&slhdsa::SlhDsaPrivateKey>,
+    context: &[u8],
+    armor: bool,
+) -> Result<Vec<u8>, EnvelopeError> {
+    sign_detached_inner(
+        payload,
+        identity,
+        slh_root.map(ArchivalSignerKey::Slh128f),
+        context,
+        armor,
+    )
+}
+
+fn sign_detached_inner(
+    payload: &mut impl Read,
+    identity: &SigningIdentity,
+    archival: Option<ArchivalSignerKey<'_>>,
     context: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>, EnvelopeError> {
@@ -274,10 +317,19 @@ pub fn sign_detached(
     let mut legs: Vec<(u16, Vec<u8>)> = vec![(SUITE_ED25519_FALCON1024, hybrid_bytes)];
 
     // Optional leg 2: hash-based SLH-DSA (lattice-free archival family).
-    if let Some(sk) = slh_root {
-        let sig = slhdsa::sign(&msg, sk)
-            .map_err(|e| EnvelopeError::Signing(format!("slh-dsa sign: {e:?}")))?;
-        legs.push((SUITE_SLH_DSA, sig));
+    if let Some(arch) = archival {
+        match arch {
+            ArchivalSignerKey::Slh128f(sk) => {
+                let sig = slhdsa::sign(&msg, sk)
+                    .map_err(|e| EnvelopeError::Signing(format!("slh-dsa sign: {e:?}")))?;
+                legs.push((SUITE_SLH_DSA, sig));
+            }
+            ArchivalSignerKey::Slh128s(sk) => {
+                let sig = slhdsa::sign_128s(&msg, sk)
+                    .map_err(|e| EnvelopeError::Signing(format!("slh-dsa-128s sign: {e:?}")))?;
+                legs.push((SUITE_SLH_DSA_128S, sig));
+            }
+        }
     }
 
     let mut out = Vec::new();
@@ -319,6 +371,23 @@ pub fn verify_detached(
     context: &[u8],
     policy: TrustPolicy,
     expected: &SignerPublicKeys,
+) -> Result<VerifiedMetadata, EnvelopeError> {
+    let keys = SealedSenderKeys {
+        ed25519_pk: expected.ed25519_pk,
+        falcon_pk: expected.falcon_pk.clone(),
+        archival_pk: expected.slh_pk.clone().map(ArchivalVerifierKey::Slh128f),
+    };
+    verify_detached_with_archival(payload, proof, context, policy, &keys)
+}
+
+/// Verify a detached proof against `payload`, `policy`, and [`SealedSenderKeys`]
+/// (supporting both `SLH-DSA-128f` and compact `SLH-DSA-128s`).
+pub fn verify_detached_with_archival(
+    payload: &mut impl Read,
+    proof: &[u8],
+    context: &[u8],
+    policy: TrustPolicy,
+    expected: &SealedSenderKeys,
 ) -> Result<VerifiedMetadata, EnvelopeError> {
     let raw = dearmor_if_needed(proof)?;
 
@@ -444,9 +513,13 @@ pub fn verify_detached(
                     }
                 }
             }
-            SUITE_SLH_DSA => match &expected.slh_pk {
-                Some(pk) => slhdsa::verify(&msg, sig, pk).is_ok(),
-                None => false,
+            SUITE_SLH_DSA => match &expected.archival_pk {
+                Some(ArchivalVerifierKey::Slh128f(pk)) => slhdsa::verify(&msg, sig, pk).is_ok(),
+                _ => false,
+            },
+            SUITE_SLH_DSA_128S => match &expected.archival_pk {
+                Some(ArchivalVerifierKey::Slh128s(pk)) => slhdsa::verify_128s(&msg, sig, pk).is_ok(),
+                _ => false,
             },
             _ => false,
         };
@@ -508,7 +581,7 @@ fn signing_message(context: &[u8], sha3_d: &[u8; 32], blake_d: &[u8; 32]) -> Vec
     msg
 }
 
-fn armor_bytes(raw: &[u8]) -> Vec<u8> {
+pub(crate) fn armor_bytes(raw: &[u8]) -> Vec<u8> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
     let mut out = String::with_capacity(b64.len() + ARMOR_BEGIN.len() + ARMOR_END.len() + 8);
@@ -525,15 +598,10 @@ fn armor_bytes(raw: &[u8]) -> Vec<u8> {
 
 /// Canonicalize armor on decode: strip the BEGIN/END markers, all whitespace
 /// and CR/LF drift, then base64-decode. Non-armored input passes through.
-fn dearmor_if_needed(proof: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
-    let text = std::str::from_utf8(proof).map_err(|_| {
-        // Binary input: must start with the magic, else bad magic.
-        if proof.len() >= 4 && &proof[..4] == MAGIC {
-            // handled below by returning the raw slice
-        }
-        EnvelopeError::BadMagic
-    });
-    // Re-derive: try text path, fall back to binary.
+pub(crate) fn dearmor_if_needed(proof: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+    if proof.len() >= 4 && &proof[..4] == MAGIC {
+        return Ok(proof.to_vec());
+    }
     if let Ok(text) = std::str::from_utf8(proof) {
         if text.trim_start().starts_with(ARMOR_BEGIN) {
             use base64::Engine as _;
@@ -549,7 +617,6 @@ fn dearmor_if_needed(proof: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
         // ASCII but not armored → not an envelope.
         return Err(EnvelopeError::BadMagic);
     }
-    let _ = text;
     Ok(proof.to_vec())
 }
 
@@ -720,5 +787,33 @@ mod tests {
         let p1 = sign_detached(&mut payload(b"x"), &id, None, b"a", false).unwrap();
         let p2 = sign_detached(&mut payload(b"x"), &id, None, b"b", false).unwrap();
         assert_ne!(p1, p2, "context must be bound into signatures");
+    }
+
+    #[test]
+    fn archival_policy_with_compact_slh_128s_passes() {
+        let id = identity();
+        let (slh_pk, slh_sk) = slhdsa::generate_keypair_128s_from_seed(&[8u8; 32]).unwrap();
+        let pks = SealedSenderKeys::from_identity(&id)
+            .with_archival(ArchivalVerifierKey::Slh128s(slh_pk));
+        let proof = sign_detached_archival(
+            &mut payload(b"compact-archive"),
+            &id,
+            Some(ArchivalSignerKey::Slh128s(&slh_sk)),
+            b"v1",
+            false,
+        )
+        .unwrap();
+        let md = verify_detached_with_archival(
+            &mut payload(b"compact-archive"),
+            &proof,
+            b"v1",
+            TrustPolicy::ArchivalRoot,
+            &pks,
+        )
+        .unwrap();
+        assert_eq!(
+            md.legs,
+            vec![LegVerdict::Ed25519Falcon1024, LegVerdict::SlhDsa]
+        );
     }
 }

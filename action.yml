@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: Apache-2.0
+name: "Origin Notary — Post-RSA Release Signing & Verification"
+description: "Sign and verify release manifests with 3 independent cryptographic families (Ed25519 + Falcon-1024 + SLH-DSA) in OENV v1."
+author: "Origin Contributors"
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  mode:
+    description: "Operation mode: 'notarize' or 'verify'"
+    required: false
+    default: "notarize"
+  paths:
+    description: "Space-separated file or directory paths to notarize (mode=notarize)"
+    required: false
+    default: ""
+  key-file:
+    description: "Path to an ORGB v2 encrypted key blob (mode=notarize)"
+    required: false
+    default: ""
+  key-b64:
+    description: "Base64-encoded ORGB v2 encrypted key blob (decoded to a temporary 0600 file if key-file is empty)"
+    required: false
+    default: ""
+  passphrase:
+    description: "Passphrase for the ORGB v2 key blob (passed only via ORIGIN_NOTARY_PASSPHRASE env)"
+    required: false
+    default: ""
+  pubkey-file:
+    description: "Path to the exported public key bundle JSON (mode=verify)"
+    required: false
+    default: ""
+  out-stem:
+    description: "Output file stem (<stem>.manifest.json, .checkpoint.json, .proof, .pubkey.json)"
+    required: false
+    default: "release-checkpoint"
+  context:
+    description: "Human-readable context cryptographically bound into the OENV v1 proof"
+    required: false
+    default: ""
+  files-root:
+    description: "Optional root directory passed to --files in verify mode"
+    required: false
+    default: ""
+  binary-path:
+    description: "Optional path to a prebuilt origin-notary binary; builds from action source if omitted"
+    required: false
+    default: ""
+
+outputs:
+  manifest-path:
+    description: "Path to the generated manifest JSON"
+    value: ${{ steps.run.outputs.manifest-path }}
+  checkpoint-path:
+    description: "Path to the generated Merkle checkpoint JSON"
+    value: ${{ steps.run.outputs.checkpoint-path }}
+  proof-path:
+    description: "Path to the ASCII-armored OENV v1 detached proof"
+    value: ${{ steps.run.outputs.proof-path }}
+  pubkey-path:
+    description: "Path to the exported public-key bundle JSON"
+    value: ${{ steps.run.outputs.pubkey-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run origin-notary
+      id: run
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_KEY_FILE: ${{ inputs.key-file }}
+        INPUT_KEY_B64: ${{ inputs.key-b64 }}
+        ORIGIN_NOTARY_PASSPHRASE: ${{ inputs.passphrase }}
+        INPUT_PUBKEY_FILE: ${{ inputs.pubkey-file }}
+        INPUT_OUT_STEM: ${{ inputs.out-stem }}
+        INPUT_CONTEXT: ${{ inputs.context }}
+        INPUT_FILES_ROOT: ${{ inputs.files-root }}
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        DEFAULT_CONTEXT: ${{ github.repository }}@${{ github.ref_name }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        TMP_KEY=""
+        cleanup() {
+          if [[ -n "${TMP_KEY}" && -f "${TMP_KEY}" ]]; then
+            rm -f "${TMP_KEY}"
+          fi
+        }
+        trap cleanup EXIT
+
+        BIN="${INPUT_BINARY_PATH}"
+        if [[ -z "${BIN}" ]]; then
+          if command -v origin-notary >/dev/null 2>&1; then
+            BIN="$(command -v origin-notary)"
+          else
+            echo "::group::Building origin-notary from ${ACTION_PATH}"
+            cargo build --release --manifest-path "${ACTION_PATH}/Cargo.toml" -p origin-notary
+            BIN="${ACTION_PATH}/target/release/origin-notary"
+            echo "::endgroup::"
+          fi
+        fi
+
+        STEM="${INPUT_OUT_STEM}"
+        CTX="${INPUT_CONTEXT:-$DEFAULT_CONTEXT}"
+
+        case "${INPUT_MODE}" in
+          notarize)
+            if [[ -z "${INPUT_PATHS}" ]]; then
+              echo "error: 'paths' input is required when mode=notarize" >&2
+              exit 2
+            fi
+            KEY_PATH="${INPUT_KEY_FILE}"
+            if [[ -z "${KEY_PATH}" ]]; then
+              if [[ -z "${INPUT_KEY_B64}" ]]; then
+                echo "error: either 'key-file' or 'key-b64' is required when mode=notarize" >&2
+                exit 2
+              fi
+              TMP_KEY="$(mktemp)"
+              chmod 600 "${TMP_KEY}"
+              printf '%s' "${INPUT_KEY_B64}" | base64 -d > "${TMP_KEY}"
+              KEY_PATH="${TMP_KEY}"
+            fi
+
+            read -r -a TARGET_PATHS <<< "${INPUT_PATHS}"
+            "${BIN}" notarize \
+              "${TARGET_PATHS[@]}" \
+              --key "${KEY_PATH}" \
+              --context "${CTX}" \
+              --out "${STEM}"
+
+            echo "manifest-path=${STEM}.manifest.json" >> "${GITHUB_OUTPUT}"
+            echo "checkpoint-path=${STEM}.checkpoint.json" >> "${GITHUB_OUTPUT}"
+            echo "proof-path=${STEM}.proof" >> "${GITHUB_OUTPUT}"
+            echo "pubkey-path=${STEM}.pubkey.json" >> "${GITHUB_OUTPUT}"
+            ;;
+
+          verify)
+            PUBKEY="${INPUT_PUBKEY_FILE:-${STEM}.pubkey.json}"
+            if [[ ! -f "${PUBKEY}" ]]; then
+              echo "error: public key bundle not found at ${PUBKEY}" >&2
+              exit 2
+            fi
+            CMD=(
+              "${BIN}" verify
+              --manifest "${STEM}.manifest.json"
+              --checkpoint "${STEM}.checkpoint.json"
+              --proof "${STEM}.proof"
+              --pubkey "${PUBKEY}"
+            )
+            if [[ -n "${INPUT_FILES_ROOT}" ]]; then
+              CMD+=(--files "${INPUT_FILES_ROOT}")
+            else
+              CMD+=(--files)
+            fi
+            "${CMD[@]}"
+            echo "manifest-path=${STEM}.manifest.json" >> "${GITHUB_OUTPUT}"
+            echo "checkpoint-path=${STEM}.checkpoint.json" >> "${GITHUB_OUTPUT}"
+            echo "proof-path=${STEM}.proof" >> "${GITHUB_OUTPUT}"
+            echo "pubkey-path=${PUBKEY}" >> "${GITHUB_OUTPUT}"
+            ;;
+
+          *)
+            echo "error: unsupported mode '${INPUT_MODE}' (expected 'notarize' or 'verify')" >&2
+            exit 2
+            ;;
+        esac

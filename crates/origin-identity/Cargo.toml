@@ -1,0 +1,19 @@
+[package]
+name = "origin-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure, zero-I/O identity kernel: entropy-gated seeds, ORGB v2 vaults with P2 decoy support, HKDF-SHA3-512 domain subkeys, and Reed-Solomon recovery shards."
+
+[features]
+wasm = ["origin-crypto-sdk/wasm"]
+
+[dependencies]
+origin-crypto-sdk.workspace = true
+blake3.workspace = true
+sha3.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
