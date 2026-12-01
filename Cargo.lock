@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "origin-envelope"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
@@ -1048,18 +1048,29 @@ dependencies = [
 
 [[package]]
 name = "origin-notary"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
- "blake3",
  "chrono",
  "clap",
  "hex",
  "libc",
- "origin-crypto-sdk",
- "origin-envelope",
+ "origin-notary-core",
  "rpassword",
  "serde_json",
+]
+
+[[package]]
+name = "origin-notary-core"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "hex",
+ "origin-crypto-sdk",
+ "origin-envelope",
+ "serde_json",
  "sha3 0.10.9",
+ "tempfile",
  "walkdir",
 ]
 
