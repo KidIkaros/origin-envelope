@@ -35,22 +35,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The workspace resolves the SDK via [patch.crates-io] -> ../origin-crypto-sdk.
-      # Pin the sibling checkout to the SDK version the workspace requires
-      # (bump alongside the Cargo.toml dependency).
-      - name: Checkout sibling SDK (patch dependency)
-        uses: actions/checkout@v4
-        with:
-          repository: KidIkaros/OriginSDK
-          ref: v0.8.0
-          path: sdks/origin-crypto-sdk
-          fetch-depth: 1
-
-      # actions/checkout refuses to write outside $GITHUB_WORKSPACE; the
-      # workspace [patch.crates-io] expects the SDK at ../origin-crypto-sdk.
-      - name: Place sibling SDK for [patch] resolution
+      # The [patch.crates-io] section is local-dev only (sibling checkout of
+      # the private SDK repo). CI builds against the pinned crates.io release
+      # (=0.8.0); the patch section is the last section in Cargo.toml.
+      - name: Drop local-dev [patch] (build against crates.io pin)
         shell: bash
-        run: cp -r "$GITHUB_WORKSPACE/sdks/origin-crypto-sdk" "$GITHUB_WORKSPACE/../origin-crypto-sdk"
+        run: sed -i.bak '/^\[patch.crates-io\]/,$d' Cargo.toml
 
       - name: Resolve release tag and version
         shell: bash
