@@ -74,10 +74,10 @@ jobs:
         shell: pwsh
         run: |
           $stage = "origin-notary-$env:RELEASE_TAG-${{ matrix.archive }}"
-          New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/origin-notary.exe" "$stage/"
           Copy-Item "README.md" "$stage/"
-          Copy-Item "docs/sample-report.html" "$stage/docs/"
+          Copy-Item "LICENSE" "$stage/"
           Compress-Archive -Path $stage -DestinationPath "$stage.zip"
           "ASSET=$stage.zip" >> $env:GITHUB_ENV
 
