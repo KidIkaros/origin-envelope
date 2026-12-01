@@ -43,7 +43,14 @@ jobs:
         with:
           repository: KidIkaros/OriginSDK
           ref: v0.8.0
-          path: ../origin-crypto-sdk
+          path: sdks/origin-crypto-sdk
+          fetch-depth: 1
+
+      # actions/checkout refuses to write outside $GITHUB_WORKSPACE; the
+      # workspace [patch.crates-io] expects the SDK at ../origin-crypto-sdk.
+      - name: Place sibling SDK for [patch] resolution
+        shell: bash
+        run: cp -r "$GITHUB_WORKSPACE/sdks/origin-crypto-sdk" "$GITHUB_WORKSPACE/../origin-crypto-sdk"
 
       - name: Resolve release tag and version
         shell: bash
