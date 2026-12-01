@@ -1,0 +1,121 @@
+name: Release binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing release tag to attach binaries to (e.g. v0.1.0)'
+        required: true
+        type: string
+        default: 'v0.1.0'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.archive }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: macos-aarch64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      # The workspace resolves the SDK via [patch.crates-io] -> ../origin-crypto-sdk.
+      # Pin the sibling checkout to the SDK version the workspace requires
+      # (bump alongside the Cargo.toml dependency).
+      - name: Checkout sibling SDK (patch dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: KidIkaros/OriginSDK
+          ref: v0.8.0
+          path: ../origin-crypto-sdk
+
+      - name: Resolve release tag and version
+        shell: bash
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then TAG="$GITHUB_REF_NAME"; fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} -p origin-notary
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="origin-notary-${RELEASE_TAG}-${{ matrix.archive }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/origin-notary" "$STAGE/"
+          cp README.md "$STAGE/"
+          cp LICENSE "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "origin-notary-$env:RELEASE_TAG-${{ matrix.archive }}"
+          New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/origin-notary.exe" "$stage/"
+          Copy-Item "README.md" "$stage/"
+          Copy-Item "docs/sample-report.html" "$stage/docs/"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+          "ASSET=$stage.zip" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.archive }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  publish:
+    name: Attach assets to ${{ github.event.inputs.release_tag || github.ref_name }}
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve release tag
+        shell: bash
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then TAG="$GITHUB_REF_NAME"; fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Generate SHA256SUMS and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+          cd ..
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --generate-notes
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist/* --clobber
