@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Origin Pass Autofill</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <span class="dot" id="status-dot"></span>
+      <span>Origin Pass</span>
+    </div>
+    <span class="host" id="tab-host">—</span>
+  </header>
+
+  <main>
+    <div class="search-row">
+      <input id="search-in" type="search" placeholder="Filter matching or all logins…" autocomplete="off">
+      <button id="show-all-btn" type="button" class="sm">All</button>
+    </div>
+    <div id="banner" class="banner hidden"></div>
+    <div id="items-box" class="items"></div>
+  </main>
+
+  <footer class="foot" id="foot-msg">Ctrl+Shift+L to open</footer>
+  <script src="popup.js"></script>
+</body>
+</html>

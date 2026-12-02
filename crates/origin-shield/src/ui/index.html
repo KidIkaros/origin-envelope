@@ -1,0 +1,831 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Origin Shield — Sovereign Security Suite</title>
+<link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+
+<a href="#main-pane" class="skip-link">Skip to main content</a>
+
+<!-- STATE 1: MISSION-DRIVEN SUITE ONBOARDING -->
+<section id="view-wizard" class="center-shell hidden">
+  <div class="auth-card">
+    <div class="auth-well">
+      <div class="eyebrow">Origin Shield</div>
+      <div class="brand-row">
+        <span class="brand-hex"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/></svg></span>
+        <span class="brand-title">Origin Shield</span>
+      </div>
+      <h1 class="hero-split">Localhost post-quantum vault and AI firewall</h1>
+      <p class="subtitle">Keys, 2FA, AI credential proxy, SSH signing, and crypto tools kept strictly on this machine</p>
+      <div class="stepper">
+        <div id="wiz-pill-0" class="step-pill active">0. Welcome</div>
+        <div id="wiz-pill-1" class="step-pill">1. Identity</div>
+        <div id="wiz-pill-2" class="step-pill">2. Protect</div>
+        <div id="wiz-pill-3" class="step-pill">3. Connect</div>
+      </div>
+
+      <!-- Step 0: Orientation + Create vs Recover -->
+      <div id="wiz-step-0">
+        <div class="pillar-grid">
+          <div class="pillar-tile">
+            <div class="pillar-head"><span class="pillar-title-l"><svg class="pillar-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Personal Vault</span></span><span class="tag">Passwords</span></div>
+            <p>Passwords, 2FA codes, Bitwarden import, contacts, recovery shares, and encrypted backups</p>
+          </div>
+          <div class="pillar-tile">
+            <div class="pillar-head"><span class="pillar-title-l"><svg class="pillar-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 1.5 13.5 3.8v4c0 3.3-2.3 5.7-5.5 6.7C4.8 13.5 2.5 11.1 2.5 7.8v-4L8 1.5z"/></svg><span>AI Firewall &amp; Memory</span></span><span class="tag">API keys</span></div>
+            <p>Keep API keys out of plain files and review what agents want to remember</p>
+          </div>
+          <div class="pillar-tile">
+            <div class="pillar-head"><span class="pillar-title-l"><svg class="pillar-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="4" cy="8" r="2"/><circle cx="12" cy="4" r="2"/><circle cx="12" cy="12" r="2"/><path d="M5.8 7.1 10.2 4.9M5.8 8.9l4.4 2.2"/></svg><span>SSH &amp; Private Network</span></span><span class="tag">Private network</span></div>
+            <p>SSH sign prompts and an encrypted peer identity for your private network</p>
+          </div>
+          <div class="pillar-tile">
+            <div class="pillar-head"><span class="pillar-title-l"><svg class="pillar-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><polygon points="8 1.5 13.5 4.7 13.5 11.3 8 14.5 2.5 11.3 2.5 4.7"/><path d="M8 8 13.5 4.7M8 8v6.5M8 8 2.5 4.7"/></svg><span>Crypto Studio &amp; Scanner</span></span><span class="tag">Encrypt &amp; scan</span></div>
+            <p>Encrypted envelopes, signed proofs, crypto scans, and tamper-evident timestamps</p>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+          <button onclick="openRecoverModal()">Recover From Shards / Restore Backup</button>
+          <button class="primary btn-icon-right" onclick="wizardGoStep(1)">Create Sovereign Vault <span>→</span></button>
+        </div>
+      </div>
+
+      <!-- Step 1: Identity -->
+      <div id="wiz-step-1" class="hidden">
+        <div id="wiz-err-1" class="err-inline hidden" role="alert"></div>
+        <div class="field">
+          <label for="wiz-pw">Master Passphrase (min 8 chars)</label>
+          <input id="wiz-pw" type="password" autocomplete="new-password" placeholder="Choose a strong passphrase…">
+          <div class="strength-bar"><div id="wiz-pw-fill" class="strength-fill"></div></div>
+          <div id="wiz-pw-hint" class="item-meta">Use a diceware phrase or 14+ characters.</div>
+        </div>
+        <div class="field">
+          <label for="wiz-pw2">Confirm Passphrase</label>
+          <input id="wiz-pw2" type="password" autocomplete="new-password" placeholder="Repeat passphrase…">
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="wiz-tier">Key-Hardening Strength</label>
+            <select id="wiz-tier" onchange="updateWizTierWarning()">
+              <option value="standard" selected>Standard (recommended)</option>
+              <option value="high">Sovereign (slowest, strongest)</option>
+              <option value="nano">Fast (testing only — weaker protection)</option>
+            </select>
+          </div>
+          <div class="field" style="display:flex;align-items:flex-end;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:9px;">
+              <input id="wiz-decoy-toggle" type="checkbox" style="width:auto;">
+              <span>Add a decoy vault (plausible deniability)</span>
+            </label>
+          </div>
+        </div>
+        <div id="wiz-tier-warn" class="banner hidden" style="margin-bottom:12px;">
+          <div><strong>Fast mode selected:</strong> much quicker to unlock, but weaker against offline guessing. For daily use, pick <strong>Standard</strong> or <strong>Sovereign</strong>.</div>
+        </div>
+        <div id="wiz-decoy-wrap" class="field hidden">
+          <label for="wiz-decoy-pw">Decoy Passphrase (must differ from master)</label>
+          <input id="wiz-decoy-pw" type="password" autocomplete="new-password" placeholder="Secondary decoy passphrase…">
+        </div>
+        <div style="display:flex;justify-content:space-between;">
+          <button onclick="wizardGoStep(0)">Back</button>
+          <button id="wiz-create-btn" class="primary" onclick="wizardCreateVault()">Create Vault &amp; Continue</button>
+        </div>
+      </div>
+
+      <!-- Step 2: First Secret OR Workspace Hygiene Check -->
+      <div id="wiz-step-2" class="hidden">
+        <p class="subtitle">Guard your first AI API key. You can import a whole <code>.env</code> file later from AI Firewall.</p>
+        <div class="presets">
+          <button class="sm" onclick="wizardPreset('ANTHROPIC_API_KEY','https://api.anthropic.com')">Anthropic</button>
+          <button class="sm" onclick="wizardPreset('OPENAI_API_KEY','https://api.openai.com')">OpenAI</button>
+          <button class="sm" onclick="wizardPreset('GITHUB_TOKEN','https://api.github.com')">GitHub</button>
+          <button class="sm" onclick="wizardPreset('STRIPE_API_KEY','https://api.stripe.com')">Stripe</button>
+        </div>
+        <div id="wiz-err-2" class="err-inline hidden" role="alert"></div>
+        <div class="row-2">
+          <div class="field"><label for="wiz-sec-name">Key Name</label><input id="wiz-sec-name" placeholder="ANTHROPIC_API_KEY"></div>
+          <div class="field"><label for="wiz-sec-url">Allowed API address (HTTPS)</label><input id="wiz-sec-url" placeholder="https://api.anthropic.com"></div>
+        </div>
+        <div class="field"><label for="wiz-sec-val">Secret Value</label><input id="wiz-sec-val" type="password" placeholder="sk-ant-…"></div>
+        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <button onclick="wizardGoStep(3)">Skip for now</button>
+          <button class="primary" onclick="wizardSaveSecret()">Save Key &amp; Continue</button>
+        </div>
+      </div>
+
+      <!-- Step 3: Harnesses + Enter Suite -->
+      <div id="wiz-step-3" class="hidden">
+        <p class="subtitle">Connect Origin to your AI tools so they get short-lived, scoped access instead of your raw keys.</p>
+        <div id="wiz-harness-list" style="margin-bottom:16px;">Scanning PATH…</div>
+        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <button class="ghost" onclick="enterCockpit()">Skip Harness Setup</button>
+          <button class="primary" onclick="enterCockpit()">Launch Origin Shield Suite →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- STATE 2: FOCUSED UNLOCK SCREEN -->
+<section id="view-unlock" class="center-shell hidden">
+  <div class="auth-card" style="max-width:480px;">
+    <div class="auth-well">
+      <div class="eyebrow">Origin Shield</div>
+      <div class="brand-row">
+        <span class="brand-hex"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/></svg></span>
+        <span class="brand-title">Origin Shield</span>
+      </div>
+      <h1 class="hero-split" style="font-size:24px;">Vault locked</h1>
+      <p class="subtitle">Unlock to use your passwords, 2FA, AI key firewall, SSH guard, and crypto tools</p>
+      <div id="unlock-err" class="err-inline hidden" role="alert"></div>
+      <form onsubmit="event.preventDefault(); submitUnlock();">
+        <div class="field">
+          <label for="unlock-pw">Master Passphrase</label>
+          <div style="display:flex;gap:8px;">
+            <input id="unlock-pw" type="password" autocomplete="current-password" placeholder="Enter passphrase">
+            <button type="button" onclick="togglePwVis('unlock-pw', this)">Show</button>
+          </div>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="unlock-ttl">Auto-Lock After</label>
+            <select id="unlock-ttl">
+              <option value="3600">1 hour</option>
+              <option value="14400">4 hours</option>
+              <option value="28800" selected>8 hours</option>
+              <option value="86400">24 hours</option>
+            </select>
+          </div>
+          <div class="field" style="display:flex;align-items:flex-end;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:8px;">
+              <input id="unlock-ssh-confirm" type="checkbox" checked style="width:auto;min-height:0;">
+              <span>Ask before SSH signs (recommended)</span>
+            </label>
+          </div>
+        </div>
+        <button id="unlock-btn" type="submit" class="primary" style="width:100%;">Unlock vault</button>
+      </form>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;gap:8px;flex-wrap:wrap;">
+        <span id="unlock-home-meta" class="item-meta mono" style="margin:0;"></span>
+        <button type="button" class="sm ghost" onclick="openLockedInspectModal()">Inspect a file (no unlock)</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- STATE 2b: USED / EXPIRED LAUNCH LINK -->
+<section id="view-dead" class="center-shell hidden">
+  <div class="auth-card" style="max-width:520px;">
+    <div class="auth-well">
+      <div class="eyebrow">Origin Shield</div>
+      <div class="brand-row">
+        <span class="brand-hex"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/></svg></span>
+        <span class="brand-title">Origin Shield</span>
+      </div>
+      <h1 class="hero-split" style="font-size:24px;">Launch link already used</h1>
+      <p class="subtitle">For your security, each launch link works once. This one has already been used.</p>
+      <div class="banner" style="margin-bottom:14px;"><div><strong>Get a fresh link:</strong> run <code>origin shield</code> in your terminal and open the printed URL. This tab's link is dead.</div></div>
+      <button class="primary" onclick="window.close();">Close This Tab</button>
+    </div>
+  </div>
+</section>
+
+<!-- STATE 3: FULL 4-PILLAR SOVEREIGN SUITE -->
+<section id="view-app" class="app-shell hidden">
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand-hex"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/></svg></span>
+      <strong style="color:var(--fg);font-weight:500;">Origin Shield</strong>
+      <span id="top-pill" class="pill tnum">Protected</span>
+      <span id="top-home" class="home-chip mono"></span>
+    </div>
+    <div class="topbar-actions">
+      <button class="sm cmdk-trigger" onclick="openCmdk()"><span class="cmdk-trigger-l"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg><span>Jump to view</span></span><span class="kbd">Ctrl+K</span></button>
+      <button class="sm" onclick="quickBackupNow()">Backup</button>
+      <button class="sm danger" onclick="openConfirmLock()">Lock vault</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <nav class="sidebar" aria-label="Primary suite navigation">
+      <div class="nav-group">Command</div>
+      <button class="nav-btn active" data-tab="home" aria-current="page" onclick="switchTab('home')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2.5 7.2 8 2.5l5.5 4.7V13a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V7.2z"/><path d="M6.3 14V9.5h3.4V14"/></svg><span>Home</span></span></button>
+      <button class="nav-btn" data-tab="approvals" onclick="switchTab('approvals')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m5.6 8.2 1.6 1.6 3.2-3.4"/></svg><span>Live Approvals</span></span><span id="nav-app-badge" class="badge tnum hidden">0</span></button>
+      <button class="nav-btn" data-tab="health" onclick="switchTab('health')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.8 8h2.6l1.5-3.5 2.4 7 1.6-3.5h4.3"/></svg><span>Doctor &amp; Activity</span></span></button>
+      <button class="nav-btn" data-tab="engines" onclick="switchTab('engines')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1"/><rect x="9" y="2.2" width="4.8" height="4.8" rx="1"/><rect x="2.2" y="9" width="4.8" height="4.8" rx="1"/><rect x="9" y="9" width="4.8" height="4.8" rx="1"/></svg><span>Suite Engines</span></span></button>
+
+      <div class="nav-group">Personal vault</div>
+      <button class="nav-btn" data-tab="passwords" onclick="switchTab('passwords')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="5.5" cy="9" r="3"/><path d="M8 7.5 13.5 2M11 4.5l2 2"/></svg><span>Passwords &amp; 2FA</span></span></button>
+      <button class="nav-btn" data-tab="contacts" onclick="switchTab('contacts')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.5c.8-2.3 2.7-3.5 5-3.5s4.2 1.2 5 3.5"/></svg><span>Contacts &amp; Identity</span></span></button>
+      <button class="nav-btn" data-tab="recovery" onclick="switchTab('recovery')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><polygon points="8 1.5 13.5 4.7 13.5 11.3 8 14.5 2.5 11.3 2.5 4.7"/><circle cx="8" cy="8" r="2"/></svg><span>Recovery &amp; Backups</span></span></button>
+
+      <div class="nav-group">AI &amp; network</div>
+      <button class="nav-btn" data-tab="firewall" onclick="switchTab('firewall')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 1.5 13.5 3.8v4c0 3.3-2.3 5.7-5.5 6.7C4.8 13.5 2.5 11.1 2.5 7.8v-4L8 1.5z"/></svg><span>AI Firewall</span></span></button>
+      <button class="nav-btn" data-tab="memory" onclick="switchTab('memory')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="3.5" cy="4" r="1.5"/><circle cx="12.5" cy="4" r="1.5"/><circle cx="8" cy="12" r="1.5"/><path d="M4.8 4.8 7 10.6M11.2 4.8 9 10.6M5 4h6"/></svg><span>AI memory</span></span><span id="nav-mem-badge" class="badge tnum hidden">0</span></button>
+      <button class="nav-btn" data-tab="network" onclick="switchTab('network')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="3.5" width="12" height="9" rx="1.5"/><path d="m4.8 6.8 2 1.7-2 1.7M8.2 10.2h3"/></svg><span>SSH &amp; PQ Tunnel</span></span></button>
+      <button class="nav-btn" data-tab="harnesses" onclick="switchTab('harnesses')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2.8a3.5 3.5 0 0 1-7 0V5.5zM8 11.8V14"/></svg><span>Connect AI tools</span></span><span id="nav-agents-badge" class="badge tnum hidden">0</span></button>
+
+      <div class="nav-group">Crypto studio</div>
+      <button class="nav-btn" data-tab="studio" onclick="switchTab('studio')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Encrypt &amp; Sign</span></span></button>
+      <button class="nav-btn" data-tab="scanner" onclick="switchTab('scanner')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg><span>Security Scanner</span></span></button>
+                 <div class="sidebar-foot"><span>Origin Shield · Local only</span></div>
+    </nav>
+
+    <main class="main-pane" id="main-pane" tabindex="-1">
+      <!-- HOME -->
+      <div id="tab-home" class="tab-panel view-enter">
+        <div class="page-head stagger-1">
+          <div><h2>Command Center</h2><p class="page-desc">Your vault, AI key firewall, and security activity at a glance</p></div>
+          <div class="head-actions"><button onclick="refreshAll(true)">Refresh</button></div>
+        </div>
+        <div id="home-banners" class="stagger-1"></div>
+        <div id="ov-stats" class="stats-grid stagger-1"></div>
+
+        <!-- PRIMARY VISUAL STAGE: Live Topology (Left) + Telemetry Stack (Right) -->
+        <div class="home-stage stagger-2">
+          <div class="panel" id="live-topology-panel">
+            <div class="panel-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="panel-title">Live data flow</span>
+                <span class="pill" id="sse-live-badge"><span class="live-dot"></span><span>Connecting SSE</span></span>
+              </div>
+              <div class="head-actions">
+                <button class="sm" id="topo-probe-btn" onclick="sendTelemetryProbe()">Send test event</button>
+                <button class="sm" onclick="switchTab('health')">Activity log</button>
+              </div>
+            </div>
+            <div class="topo-wrap">
+              <svg id="live-topology-svg" class="topo-svg" viewBox="0 0 860 210" role="img" aria-label="Live Origin Shield data flow topology">
+                <!-- Flow Lanes -->
+                <path id="lane-firewall-in" class="topo-edge" d="M 192 42 C 260 42, 285 95, 340 95"/>
+                <path id="lane-ssh-in" class="topo-edge" d="M 192 105 L 340 105"/>
+                <path id="lane-vault-in" class="topo-edge" d="M 192 168 C 260 168, 285 115, 340 115"/>
+                <path id="lane-firewall-out" class="topo-edge" d="M 520 95 C 575 95, 600 42, 668 42"/>
+                <path id="lane-memory-out" class="topo-edge" d="M 520 105 L 668 105"/>
+                <path id="lane-vault-out" class="topo-edge" d="M 520 115 C 575 115, 600 168, 668 168"/>
+                <path id="lane-notary-out" class="topo-edge" d="M 520 125 C 575 135, 605 180, 668 176"/>
+
+                <!-- Left Caller Nodes -->
+                <g id="node-agents" class="topo-node clickable" onclick="switchTab('health')">
+                  <rect class="topo-node-rect" x="12" y="16" width="180" height="52" rx="8"/>
+                  <text class="topo-title" x="26" y="38">AI agents</text>
+                  <text class="topo-sub" id="topo-agents-sub" x="26" y="55">MCP · OACP-1</text>
+                </g>
+                <g id="node-ssh" class="topo-node clickable" onclick="switchTab('network')">
+                  <rect class="topo-node-rect" x="12" y="79" width="180" height="52" rx="8"/>
+                  <text class="topo-title" x="26" y="101">Terminal / SSH</text>
+                  <text class="topo-sub" x="26" y="118">SSH_AUTH_SOCK Gate</text>
+                </g>
+                <g id="node-human" class="topo-node clickable" onclick="switchTab('passwords')">
+                  <rect class="topo-node-rect" x="12" y="142" width="180" height="52" rx="8"/>
+                  <text class="topo-title" x="26" y="164">You / browser</text>
+                  <text class="topo-sub" x="26" y="181">Shield + Native Host</text>
+                </g>
+
+                <!-- Center Sovereign Guard Core -->
+                <g id="node-core" class="topo-node clickable" onclick="switchTab('approvals')">
+                  <rect class="topo-node-core" x="340" y="62" width="180" height="86" rx="12"/>
+                  <text class="topo-title" x="430" y="92" text-anchor="middle">Origin Shield Core</text>
+                  <text class="topo-sub" x="430" y="111" text-anchor="middle">Approvals · redaction</text>
+                  <text class="topo-sub" id="topo-core-sub" x="430" y="130" text-anchor="middle">Suite 0x0004 Guard</text>
+                </g>
+
+                <!-- Right Protected Nodes -->
+                <g id="node-apis" class="topo-node clickable" onclick="switchTab('firewall')">
+                  <rect class="topo-node-rect" x="668" y="16" width="180" height="52" rx="8"/>
+                  <text class="topo-title" x="682" y="38">Allowed APIs</text>
+                  <text class="topo-sub" x="682" y="55">Inject &amp; redact</text>
+                </g>
+                <g id="node-memory" class="topo-node clickable" onclick="switchTab('memory')">
+                  <rect class="topo-node-rect" x="668" y="79" width="180" height="52" rx="8"/>
+                  <text class="topo-title" x="682" y="101">AI memory</text>
+                  <text class="topo-sub" x="682" y="118">Quarantine review</text>
+                </g>
+                <g id="node-vaults" class="topo-node clickable" onclick="switchTab('passwords')">
+                  <rect class="topo-node-rect" x="668" y="142" width="180" height="52" rx="8"/>
+                  <text class="topo-title" x="682" y="164">Vaults</text>
+                  <text class="topo-sub" x="682" y="181">Vaults &amp; proofs</text>
+                </g>
+
+                <g id="topo-packets"></g>
+              </svg>
+            </div>
+            <div class="topo-legend">
+              <span><span class="topo-dot" style="background:var(--accent)"></span>Allowed / Verified</span>
+              <span><span class="topo-dot" style="background:var(--warn)"></span>Scrubbed / Quarantined</span>
+              <span><span class="topo-dot" style="background:var(--bad)"></span>Blocked / Denied</span>
+            </div>
+          </div>
+
+          <div id="telemetry-spark-grid" class="telemetry-stack">
+            <div class="panel spark-card" id="telemetry-spark-ops"><div class="item-meta">Loading operations</div></div>
+            <div class="panel spark-card" id="telemetry-spark-blocks"><div class="item-meta">Loading scrubber metrics</div></div>
+            <div class="panel spark-card" id="telemetry-capacity-card"><div class="item-meta">Loading runtime capacity</div></div>
+          </div>
+        </div>
+
+        <div class="home-secondary stagger-2">
+          <div class="panel bezel" id="home-posture-panel"></div>
+
+          <div class="panel" id="live-agents-panel">
+            <div class="panel-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="panel-title">Connected AI Agents</span>
+                <span id="live-agents-count-pill" class="tag tnum">0 active</span>
+              </div>
+              <div class="head-actions">
+                <button class="sm" onclick="switchTab('harnesses')">Harnesses</button>
+                <button class="sm" onclick="setStreamFilter('agent'); switchTab('health')">Stream</button>
+              </div>
+            </div>
+            <div id="live-agents-box"><div class="empty-state-card">Loading AI agent sessions</div></div>
+          </div>
+        </div>
+
+        <div class="panel stagger-3">
+          <div class="panel-head"><span class="panel-title">Quick actions</span></div>
+          <div class="presets" style="margin:0;">
+            <button onclick="switchTab('studio')">Encrypt / Sign File</button>
+            <button onclick="switchTab('scanner')">Scan a project or server</button>
+            <button onclick="openDotenvModal()">Import .env Keys</button>
+            <button onclick="openVaultImportModal('bw')">Import / Sync Bitwarden</button>
+            <button onclick="switchTab('recovery')">Export recovery shares</button>
+            <button onclick="switchTab('notary')">Timestamp a folder</button>
+          </div>
+        </div>
+        <div class="panel stagger-3">
+          <div class="panel-head"><span class="panel-title">Recent activity</span><button class="sm" onclick="switchTab('health')">Health &amp; activity</button></div>
+          <div id="ov-events-box">Loading…</div>
+        </div>
+      </div>
+
+      <!-- LIVE APPROVALS -->
+      <div id="tab-approvals" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Live Human Approvals</h2><p class="page-desc">AI tools and SSH requests wait here for your approval</p></div>
+        </div>
+        <div id="approvals-box" class="stagger-2"></div>
+      </div>
+
+      <!-- DOCTOR & ACTIVITY -->
+      <div id="tab-health" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Health &amp; activity</h2><p class="page-desc">Security checks, live activity, and a filterable operations log</p></div>
+          <button onclick="loadDoctor()">Run checks</button>
+        </div>
+        <div id="doctor-box" class="stagger-2"></div>
+        <div class="panel stagger-3">
+          <div class="panel-head"><span class="panel-title">Live Telemetry &amp; Operations Stream</span></div>
+          <div class="stream-controls">
+            <div class="stream-filters" id="stream-filters">
+              <button type="button" class="sm stream-pill active" data-lane="all" onclick="setStreamFilter('all')">All</button>
+              <button type="button" class="sm stream-pill" data-lane="agent" onclick="setStreamFilter('agent')">Agents</button>
+              <button type="button" class="sm stream-pill" data-lane="firewall" onclick="setStreamFilter('firewall')">Firewall</button>
+              <button type="button" class="sm stream-pill" data-lane="ssh" onclick="setStreamFilter('ssh')">SSH</button>
+              <button type="button" class="sm stream-pill" data-lane="memory" onclick="setStreamFilter('memory')">Memory</button>
+              <button type="button" class="sm stream-pill" data-lane="vault" onclick="setStreamFilter('vault')">Vault</button>
+              <button type="button" class="sm stream-pill" data-lane="notary" onclick="setStreamFilter('notary')">Notary</button>
+              <button type="button" class="sm stream-pill" data-lane="blocked" onclick="setStreamFilter('blocked')">Blocks Only</button>
+            </div>
+            <div class="head-actions">
+              <span id="stream-buffered-pill" class="tag warn hidden"></span>
+              <button type="button" class="sm" id="stream-pause-btn" onclick="toggleStreamPause()">Pause Stream</button>
+              <button type="button" class="sm" onclick="clearStreamView()">Clear</button>
+            </div>
+          </div>
+          <div id="events-box" class="stream-console"></div>
+        </div>
+      </div>
+
+      <!-- SUITE ENGINES -->
+      <div id="tab-engines" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Suite engines</h2><p class="page-desc">Companion tools: <strong>Arca</strong> (offline custody), <strong>Vallum</strong> (private networking), <strong>Shroud</strong> (binary hardening), <strong>knife</strong> (binary analysis)</p></div>
+          <div class="head-actions">
+            <button id="engines-rescan-btn" onclick="loadEnginesStatus(true)">Rescan Engines</button>
+          </div>
+        </div>
+        <div id="engines-matrix-grid" class="engine-grid stagger-2">Loading engine inventory…</div>
+        <div class="row-2 stagger-2">
+          <div class="panel">
+            <div class="panel-head"><span class="panel-title">Arca — Offline Credential Authority</span><button class="sm" id="arca-probe-btn" onclick="probeArcaStatus()">Probe Arca</button></div>
+            <div class="field"><label for="arca-home-in">Arca Home Directory (optional)</label><input id="arca-home-in" placeholder="Default: ~/.arca (leave blank)" onkeydown="if(event.key==='Enter') probeArcaStatus()"></div>
+            <div id="arca-engine-box">Loading Arca status…</div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-title">Vallum — network checks</span>
+              <div class="head-actions">
+                <button class="sm" onclick="switchTab('network')">Open PQ Peer Keys</button>
+                <button class="sm" id="vallum-doctor-btn" onclick="runVallumDoctor()">Run checks</button>
+              </div>
+            </div>
+            <div class="field"><label for="vallum-cfg-in">Vallum Config Path (optional)</label><input id="vallum-cfg-in" placeholder="/etc/vallum/client.toml (optional)" onkeydown="if(event.key==='Enter') runVallumDoctor()"></div>
+            <div id="vallum-doctor-box">Loading Vallum doctor…</div>
+          </div>
+        </div>
+        <div class="panel stagger-3" style="margin-top:16px;">
+          <div class="panel-head">
+            <span class="panel-title">Shroud — binary audit &amp; provenance</span>
+            <div class="head-actions">
+              <button class="sm" id="shroud-self-audit-btn" onclick="selfAuditShroudOrigin()">Audit this app</button>
+            </div>
+          </div>
+          <div class="row-2">
+            <div>
+              <div class="field"><label for="shroud-bin-in">Binary to audit</label><input id="shroud-bin-in" placeholder="/home/user/.cargo/bin/origin" onkeydown="if(event.key==='Enter') runShroudAudit()"></div>
+              <button class="primary" id="shroud-audit-btn" onclick="runShroudAudit()">Audit Binary</button>
+              <div id="shroud-audit-out" style="margin-top:10px;"></div>
+            </div>
+            <div>
+              <div class="field"><label for="shroud-manifest-in">Manifest path</label><input id="shroud-manifest-in" placeholder="/path/to/manifest.json"></div>
+              <div class="field"><label for="shroud-suspect-in">Release folder</label><input id="shroud-suspect-in" placeholder="/path/to/crate-tree"></div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                <label style="display:flex;align-items:center;gap:6px;margin:0;"><input id="shroud-pub-mode" type="checkbox" style="width:auto;"> Public verification mode</label>
+                <button onclick="runShroudVerify()">Verify Provenance</button>
+              </div>
+              <div id="shroud-verify-out" style="margin-top:10px;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PASSWORDS & 2FA -->
+      <div id="tab-passwords" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Passwords &amp; 2FA</h2><p class="page-desc">Logins, 2FA codes, notes, cards, and identities. AI tools can never read these.</p></div>
+          <div class="head-actions">
+            <button onclick="openExtSetupModal()">Browser Extension</button>
+            <button onclick="openVaultImportModal('bw')">Import / Sync Bitwarden</button>
+            <button class="primary" onclick="openAddPassModal()">+ Add Item</button>
+          </div>
+        </div>
+        <div class="vault-layout stagger-2">
+          <aside class="panel vault-rail" id="pass-rail"></aside>
+          <div>
+            <div class="vault-toolbar">
+              <input id="pass-search" style="flex:1 1 240px;" placeholder="Search vault" oninput="renderPassList(true)">
+              <span id="pass-count-label" class="item-meta tnum" style="margin:0;"></span>
+            </div>
+            <div id="pass-hygiene-strip"></div>
+            <div id="pass-box"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- CONTACTS & IDENTITY -->
+      <div id="tab-contacts" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Contacts &amp; your identity</h2><p class="page-desc">Share your public identity to receive encrypted files, and pin people you trust</p></div>
+          <button class="primary" onclick="openAddContactModal()">+ Add Contact</button>
+        </div>
+        <div id="identity-card-box" class="stagger-2"></div>
+        <div class="panel stagger-3">
+          <div class="panel-head"><span class="panel-title">Contacts Book</span></div>
+          <div id="contacts-box"></div>
+        </div>
+      </div>
+
+      <!-- RECOVERY & BACKUPS -->
+      <div id="tab-recovery" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Recovery &amp; backups</h2><p class="page-desc">Split your identity into recovery shares (only some are needed to recover) and keep encrypted backups</p></div>
+        </div>
+        <div class="panel stagger-2">
+          <div class="panel-head"><span class="panel-title">Encrypted backup</span></div>
+          <div class="row-2">
+            <div class="field"><label for="backup-path-input">Destination Path (optional)</label><input id="backup-path-input" placeholder="Default: $ORIGIN_HOME/backups/origin-backup-&lt;ts&gt;.oenv"></div>
+            <div class="field" style="display:flex;align-items:flex-end;gap:8px;">
+              <button class="primary" id="backup-create-btn" onclick="createBackup()">Create Encrypted Backup</button>
+              <button onclick="openRestoreModal()">Restore From Backup</button>
+            </div>
+          </div>
+          <div id="backup-result" class="item-meta"></div>
+        </div>
+        <div class="panel stagger-3">
+          <div class="panel-head"><span class="panel-title">Recovery shares</span></div>
+          <div class="row-3">
+            <div class="field"><label for="shard-k">Shares needed to recover</label><input id="shard-k" type="number" min="2" max="16" value="2"></div>
+            <div class="field"><label for="shard-n">Shares to create</label><input id="shard-n" type="number" min="2" max="16" value="3"></div>
+            <div class="field" style="display:flex;align-items:flex-end;gap:8px;">
+              <button class="primary" id="shards-export-btn" onclick="exportShards()">Create shares</button>
+              <button onclick="openRecoverModal()">Recover from shares</button>
+            </div>
+          </div>
+          <div id="shards-box"></div>
+        </div>
+      </div>
+
+      <!-- AI FIREWALL -->
+      <div id="tab-firewall" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>AI key firewall</h2><p class="page-desc">Keys stay encrypted and are only sent to the API addresses you allow</p></div>
+          <div class="head-actions">
+            <button onclick="openDotenvModal()">Import <code>.env</code></button>
+            <button class="primary" onclick="openAddSecretModal()">+ Add API Key</button>
+          </div>
+        </div>
+        <div id="secrets-box" class="stagger-2"></div>
+      </div>
+
+      <!-- AI MEMORY GRAPH -->
+      <div id="tab-memory" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>AI memory</h2><p class="page-desc">Review what agents want to remember, approve facts, and keep private notes agents cannot see</p></div>
+          <div class="head-actions">
+            <button onclick="verifyMem()">Verify signatures</button>
+            <button class="primary" onclick="openAddMemoryModal()">+ Add fact</button>
+          </div>
+        </div>
+        <div class="panel stagger-2">
+          <div class="panel-head">
+            <span class="panel-title">Waiting for review</span>
+          </div>
+          <div id="memory-box"></div>
+        </div>
+        <div id="verify-box" class="stagger-2"></div>
+        <div class="panel stagger-3">
+          <div class="panel-head">
+            <span class="panel-title">All memories</span>
+            <input id="mem-search" style="max-width:260px;" placeholder="Filter facts" oninput="queueMemorySearch()">
+          </div>
+          <div id="memory-all-box"></div>
+        </div>
+      </div>
+
+      <!-- SSH & PQ TUNNEL -->
+      <div id="tab-network" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>SSH &amp; private network</h2><p class="page-desc">SSH signing approvals and your Vallum peer identity</p></div>
+          <button onclick="loadTunnelIdentity()">Refresh Peer Keys</button>
+        </div>
+        <div class="panel stagger-2">
+          <div class="panel-head"><span class="panel-title">SSH agent</span><button class="sm" onclick="testSshAgent()">Test agent</button></div>
+          <div id="ssh-tools-box"></div>
+          <div id="ssh-test-out" class="item-meta" style="margin-top:8px;"></div>
+        </div>
+        <div class="panel stagger-3">
+          <div class="panel-head"><span class="panel-title">Vallum peer identity</span></div>
+          <div id="tunnel-box"></div>
+        </div>
+      </div>
+
+      <!-- AI HARNESSES -->
+      <div id="tab-harnesses" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Connect AI tools</h2><p class="page-desc">Link your coding agents to Origin without replacing their existing setup</p></div>
+          <button onclick="loadHarnesses()">Scan again</button>
+        </div>
+        <div class="panel stagger-2"><div id="harnesses-box"></div></div>
+      </div>
+
+      <!-- ENCRYPT & SIGN STUDIO -->
+      <div id="tab-studio" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Crypto Studio</h2><p class="page-desc">Encrypt, sign, timestamp, and verify files — plus OCRA approval codes</p></div>
+        </div>
+        <div class="seg-tabs stagger-1">
+          <button class="seg-btn active" id="st-mode-seal" onclick="setStudioTab('seal')">Encrypt / decrypt</button>
+          <button class="seg-btn" id="st-mode-sign" onclick="setStudioTab('sign')">Sign / verify</button>
+          <button class="seg-btn" id="st-mode-notary" onclick="setStudioTab('notary')">Timestamp &amp; inspect</button>
+          <button class="seg-btn" id="st-mode-ceremony" onclick="setStudioTab('ceremony')">OCRA approvals</button>
+        </div>
+
+        <div id="studio-seal-pane" class="stagger-2">
+          <div class="row-2">
+            <div class="panel">
+              <div class="panel-head"><span class="panel-title">Encrypt a file or message</span></div>
+              <div class="dropzone" id="seal-drop">Drop file here or click to choose<input type="file" id="seal-file-in" class="hidden"></div>
+              <div class="field" style="margin-top:12px;"><label for="seal-text">Or plaintext message</label><textarea id="seal-text" rows="3" placeholder="Type text to encrypt…"></textarea></div>
+              <div class="row-2">
+                <div class="field"><label for="seal-recip">Recipient (self / petname)</label><input id="seal-recip" value="self" list="contacts-datalist" placeholder="self, petname, or public.json"></div>
+                <div class="field adv-wrap"><label for="seal-ctx">Context binding</label><input id="seal-ctx" value="origin-shield-seal"></div>
+              </div>
+              <div style="display:flex;gap:14px;margin-bottom:12px;">
+                <label style="display:flex;align-items:center;gap:6px;margin:0;"><input id="seal-sign" type="checkbox" checked style="width:auto;"> Sign with 3-family key</label>
+                <label style="display:flex;align-items:center;gap:6px;margin:0;"><input id="seal-armor" type="checkbox" style="width:auto;"> ASCII Armor</label>
+              </div>
+              <button class="primary" id="studio-seal-btn" onclick="runStudioSeal()">Encrypt</button>
+              <div id="seal-out" class="item-meta" style="margin-top:10px;"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head"><span class="panel-title">Decrypt a file</span></div>
+              <div class="dropzone" id="open-drop">Drop <code>.oenv</code> envelope here or click to choose<input type="file" id="open-file-in" class="hidden"></div>
+              <div class="row-2" style="margin-top:12px;">
+                <div class="field"><label for="open-sender">Pinned Sender (petname / self)</label><input id="open-sender" placeholder="Optional: self or contact" list="contacts-datalist"></div>
+                <div class="field adv-wrap"><label for="open-policy">Acceptance Policy</label><select id="open-policy"><option value="post-lattice" selected>post-lattice (0x0004)</option><option value="hybrid">hybrid (0x0001+)</option></select></div>
+              </div>
+              <button class="primary" onclick="runStudioOpen()">Decrypt &amp; verify</button>
+              <div id="open-out" style="margin-top:10px;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="studio-sign-pane" class="hidden stagger-2">
+          <div class="row-2">
+            <div class="panel">
+              <div class="panel-head"><span class="panel-title">Sign a file or message</span></div>
+              <div class="dropzone" id="sign-drop">Drop file to sign or click to choose<input type="file" id="sign-file-in" class="hidden"></div>
+              <div class="field" style="margin-top:12px;"><label for="sign-text">Or text to sign</label><textarea id="sign-text" rows="3" placeholder="Message or release digest…"></textarea></div>
+              <details class="adv"><summary>Advanced</summary>
+              <div class="row-2">
+                <div class="field"><label for="sign-ctx">Domain Context</label><input id="sign-ctx" value="origin-shield-sign"></div>
+                <div class="field" style="display:flex;align-items:flex-end;"><label style="display:flex;align-items:center;gap:6px;margin-bottom:9px;"><input id="sign-compact" type="checkbox" style="width:auto;"> Compact SLH-128s</label></div>
+              </div>
+            </details>
+              <button class="primary" id="studio-sign-btn" onclick="runStudioSign()">Create signature</button>
+              <div id="sign-out" style="margin-top:10px;"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head"><span class="panel-title">Verify a signature</span></div>
+              <div class="row-2">
+                <div class="dropzone" id="ver-data-drop">1. Drop payload file<input type="file" id="ver-data-in" class="hidden"></div>
+                <div class="dropzone" id="ver-sig-drop">2. Drop <code>.osig</code> proof<input type="file" id="ver-sig-in" class="hidden"></div>
+              </div>
+              <div class="field" style="margin-top:10px;"><label for="ver-text">Or payload text (if no payload file)</label><input id="ver-text" placeholder="Exact signed message…"></div>
+              <div class="field"><label for="ver-sig-text">Or paste armored <code>.osig</code></label><textarea id="ver-sig-text" rows="3" class="mono" placeholder="-----BEGIN ORIGIN ENVELOPE-----"></textarea></div>
+              <div class="row-2">
+                <div class="field"><label for="ver-signer">Signer (self, petname, or JSON)</label><input id="ver-signer" value="self" list="contacts-datalist"></div>
+                <div class="field"><label for="ver-ctx">Expected Context</label><input id="ver-ctx" value="origin-shield-sign"></div>
+              </div>
+              <button class="primary" onclick="runStudioVerify()">Verify Signature</button>
+              <div id="verify-out" style="margin-top:10px;"></div>
+            </div>
+          </div>
+        </div>
+        <div id="studio-notary-pane" class="hidden stagger-2">
+          <div class="page-head" style="margin-bottom:12px;"><div><p class="page-desc">SHA3-256 + BLAKE3 Merkle checkpoints and policy-checked header inspection for Origin containers</p></div></div>
+        <div class="page-head stagger-1">
+          <div><h2>Merkle Notary &amp; Zero-Key Artifact Inspector</h2><p class="page-desc">SHA3-256 + BLAKE3 Merkle checkpoints and policy-checked header inspection for Origin containers</p></div>
+        </div>
+        <div class="row-2 stagger-2">
+          <div class="panel">
+            <div class="panel-head"><span class="panel-title">Timestamp a folder</span></div>
+            <div class="field"><label for="notary-path">Folder or File Path</label><input id="notary-path" placeholder="/path/to/release-artifacts"></div>
+            <div class="field"><label for="notary-ctx">Context Label</label><input id="notary-ctx" value="origin-shield-checkpoint"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+              <button class="primary" id="notary-seal-btn" onclick="runNotarySeal()">Create timestamp</button>
+              <button onclick="runNotaryVerify()">Verify Against Disk</button>
+              <label class="btn-like">Load .checkpoint.json<input type="file" accept=".json,application/json" class="hidden" onchange="loadNotaryCheckpointFile(this)"></label>
+            </div>
+            <div id="notary-out"></div>
+            <div id="notary-saved-box" style="margin-top:16px;"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><span class="panel-title">Inspect a file (no keys needed)</span></div>
+            <div class="dropzone" id="inspect-drop">Drop <code>.oenv</code>, <code>.osig</code>, <code>.oidb</code>, <code>.orgb</code>, <code>.oshd</code>, or <code>.og*</code> file<input type="file" id="inspect-file-in" class="hidden"></div>
+            <div class="field" style="margin-top:12px;"><label for="inspect-policy">Policy check</label><select id="inspect-policy"><option value="">No policy check</option><option value="post-lattice">post-lattice</option><option value="archival">archival</option><option value="hybrid">hybrid</option></select></div>
+            <div id="inspect-out"></div>
+          </div>
+        </div>
+        </div>
+
+        <div id="studio-ceremony-pane" class="hidden stagger-2">
+          <div class="page-head" style="margin-bottom:12px;"><div><p class="page-desc">Air-gapped approval codes with signed receipts</p></div></div>
+        <div class="page-head stagger-1">
+          <div><h2>Air-Gapped OCRA &amp; Key Ceremonies</h2><p class="page-desc">Air-gapped approval codes with signed receipts</p></div>
+        </div>
+        <div class="row-2 stagger-2">
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-title">1. Create a challenge &amp; approve</span>
+              <button class="sm" id="ocra-mint-btn" onclick="mintOcraChallenge()">New challenge</button>
+            </div>
+            <div class="row-2">
+              <div class="field">
+                <label for="ocra-suite">OCRA suite</label>
+                <select id="ocra-suite">
+                  <option value="OCRA-1:HOTP-SHA256-8:QN08" selected>OCRA-1:HOTP-SHA256-8:QN08</option>
+                  <option value="OCRA-1:HOTP-SHA1-6:QN08">OCRA-1:HOTP-SHA1-6:QN08</option>
+                  <option value="OCRA-1:HOTP-SHA512-8:QA08">OCRA-1:HOTP-SHA512-8:QA08</option>
+                  <option value="OCRA-1:HOTP-SHA256-8:C-QN08-T1M">OCRA-1:HOTP-SHA256-8:C-QN08-T1M</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ocra-challenge">Challenge (<code>Q</code>)</label>
+                <input id="ocra-challenge" class="mono" placeholder="Click Mint Challenge or enter Q…">
+              </div>
+            </div>
+            <div class="field"><label for="ocra-action">What are you approving?</label><input id="ocra-action" value="Approve Sovereign Release Checkpoint"></div>
+            <div class="row-2">
+              <div class="field">
+                <label for="ocra-key-source">Key Source</label>
+                <select id="ocra-key-source" onchange="toggleOcraKeySource()">
+                  <option value="vault" selected>This vault</option>
+                  <option value="custom">Shared secret</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ocra-counter">Counter (<code>C</code>)</label>
+                <input id="ocra-counter" type="number" min="0" value="0">
+              </div>
+            </div>
+            <div id="ocra-custom-key-wrap" class="row-2 hidden">
+              <div class="field"><label for="ocra-custom-key">Shared Secret (&ge; 16 bytes)</label><input id="ocra-custom-key" type="password" placeholder="e.g. 12345678901234567890"></div>
+              <div class="field"><label for="ocra-custom-enc">Key Encoding</label><select id="ocra-custom-enc"><option value="utf8" selected>UTF-8 / ASCII</option><option value="hex">Hex</option></select></div>
+            </div>
+            <div class="row-2">
+              <div class="field"><label for="ocra-session">Session note (optional)</label><input id="ocra-session" placeholder="e.g. prod-release-v0.9"></div>
+              <div class="field" style="display:flex;align-items:flex-end;">
+                <label style="display:flex;align-items:center;gap:6px;margin-bottom:9px;"><input id="ocra-sign-proof" type="checkbox" checked style="width:auto;"> Include a signed receipt</label>
+              </div>
+            </div>
+            <button class="primary" id="ocra-approve-btn" onclick="runOcraApprove()">Compute approval code</button>
+            <div id="ocra-approve-out" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-title">2. Verify an approval</span>
+              <button class="sm" id="ocra-load-last-btn" onclick="loadLastOcraIntoVerifier()">Load Last Approval</button>
+            </div>
+            <div class="row-2">
+              <div class="field"><label for="ocra-ver-suite">Expected Suite</label><select id="ocra-ver-suite"><option value="OCRA-1:HOTP-SHA256-8:QN08" selected>OCRA-1:HOTP-SHA256-8:QN08</option><option value="OCRA-1:HOTP-SHA1-6:QN08">OCRA-1:HOTP-SHA1-6:QN08</option><option value="OCRA-1:HOTP-SHA512-8:QA08">OCRA-1:HOTP-SHA512-8:QA08</option><option value="OCRA-1:HOTP-SHA256-8:C-QN08-T1M">OCRA-1:HOTP-SHA256-8:C-QN08-T1M</option></select></div>
+              <div class="field"><label for="ocra-ver-counter">Counter (<code>C</code>)</label><input id="ocra-ver-counter" type="number" min="0" value="0"></div>
+            </div>
+            <div class="row-2">
+              <div class="field"><label for="ocra-ver-challenge">Challenge (<code>Q</code>)</label><input id="ocra-ver-challenge" class="mono" placeholder="Challenge string…"></div>
+              <div class="field"><label for="ocra-ver-code">Approval code</label><input id="ocra-ver-code" class="mono" placeholder="6-10 digits…"></div>
+            </div>
+            <div class="row-2">
+              <div class="field">
+                <label for="ocra-ver-key-source">Verifier Key Source</label>
+                <select id="ocra-ver-key-source" onchange="toggleOcraKeySource()">
+                  <option value="vault" selected>This vault</option>
+                  <option value="custom">Shared secret</option>
+                </select>
+              </div>
+              <div class="field"><label for="ocra-ver-session">Session Info (<code>S</code>)</label><input id="ocra-ver-session" placeholder="Optional session info"></div>
+            </div>
+            <div id="ocra-ver-custom-wrap" class="row-2 hidden">
+              <div class="field"><label for="ocra-ver-custom-key">Shared Secret</label><input id="ocra-ver-custom-key" type="password"></div>
+              <div class="field"><label for="ocra-ver-custom-enc">Key Encoding</label><select id="ocra-ver-custom-enc"><option value="utf8" selected>UTF-8 / ASCII</option><option value="hex">Hex</option></select></div>
+            </div>
+            <div class="field"><label for="ocra-ver-transcript">Receipt transcript (optional)</label><textarea id="ocra-ver-transcript" rows="2" class="mono" placeholder='{"format":"origin-ocra-ceremony-v1",...}'></textarea></div>
+            <div class="field"><label for="ocra-ver-proof">Signed receipt (optional)</label><textarea id="ocra-ver-proof" rows="3" class="mono" placeholder="-----BEGIN ORIGIN ENVELOPE-----"></textarea></div>
+            <button class="primary" id="ocra-verify-btn" onclick="runOcraVerify()">Verify approval</button>
+            <div id="ocra-verify-out" style="margin-top:12px;"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+        </div>
+        <datalist id="contacts-datalist"><option value="self"></datalist>
+      </div>
+
+      <!-- SECURITY SCANNER & ENTROPY -->
+      <div id="tab-scanner" class="tab-panel hidden">
+        <div class="page-head stagger-1">
+          <div><h2>Security scanner</h2><p class="page-desc">Check projects for weak crypto, leaked keys, server TLS settings, and randomness quality</p></div>
+        </div>
+        <div class="panel stagger-2">
+          <div class="panel-head"><span class="panel-title">Project &amp; server scan</span></div>
+          <div class="row-3">
+            <div class="field"><label for="scan-mode">Scan Mode</label><select id="scan-mode"><option value="workspace">Local Directory / File</option><option value="endpoint">Server TLS (host:port)</option><option value="binary">Binary scan</option></select></div>
+            <div class="field"><label for="scan-target">Target Path or host:port</label><input id="scan-target" placeholder="/path/to/repo or host:443" onkeydown="if(event.key==='Enter') runScan('json')"></div>
+            <div class="field" style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;">
+              <button class="primary" id="scan-run-btn" onclick="runScan('json')">Run Scan</button>
+              <button id="scan-cbom-btn" onclick="runScan('cbom')">Export crypto inventory</button>
+              <button id="scan-self-origin-btn" onclick="quickAuditOriginBinary()">Audit this app</button>
+            </div>
+          </div>
+          <div id="scan-out"></div>
+        </div>
+        <div class="panel stagger-3">
+          <div class="panel-head"><span class="panel-title">Randomness check</span></div>
+          <div class="field"><label for="entropy-in">Paste key/token sample or drop a binary sample</label><textarea id="entropy-in" rows="2" class="mono" placeholder="Paste high-entropy sample to check Shannon/min-entropy and chi-squared"></textarea></div>
+          <button onclick="runEntropy()">Analyze</button>
+          <div id="entropy-out" style="margin-top:12px;"></div>
+        </div>
+      </div>
+
+      <!-- NOTARY & ARTIFACT INSPECTOR -->
+      <!-- AIR-GAPPED OCRA & KEY CEREMONIES -->
+      <!-- IN-APP MODAL -->
+<div id="modal-backdrop" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h3 id="modal-title">Dialog</h3>
+    <div id="modal-body"></div>
+    <div class="modal-foot" id="modal-foot"></div>
+  </div>
+</div>
+
+<!-- COMMAND PALETTE (Ctrl+K / Cmd+K) -->
+<div id="cmdk-backdrop" class="modal-backdrop hidden" onclick="if(event.target===this) closeCmdk()">
+  <div class="modal cmdk-box" role="dialog" aria-modal="true" aria-label="Command palette">
+    <input id="cmdk-input" aria-label="Search views or actions" placeholder="Search views or actions" oninput="renderCmdkList()">
+    <div id="cmdk-list" class="cmdk-list"></div>
+  </div>
+</div>
+
+<!-- TOASTS -->
+<div id="toast-wrap" class="toast-wrap" aria-live="polite" aria-atomic="false"></div>
+<div id="assert-announcer" class="visually-hidden" role="alert" aria-live="assertive"></div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

@@ -6,6 +6,11 @@ license.workspace = true
 authors.workspace = true
 description = "Receipt, checkpoint, manifest, and key formats for origin-notary — the single definition shared by the CLI and every verification surface (WASM drop-zone included)."
 
+[features]
+default = ["fs"]
+fs = ["dep:walkdir", "dep:chrono"]
+wasm = ["origin-envelope/wasm", "origin-crypto-sdk/wasm"]
+
 [dependencies]
 origin-envelope = { path = "../origin-envelope" }
 origin-crypto-sdk.workspace = true
@@ -13,8 +18,8 @@ blake3.workspace = true
 sha3.workspace = true
 hex.workspace = true
 serde_json = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-walkdir = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+walkdir = { version = "2", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

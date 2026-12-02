@@ -9,10 +9,15 @@
 //! Terminal I/O, prompting, and process exit live in the CLI; everything
 //! here is pure (fs reads only where a path is the input).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+#[cfg(feature = "fs")]
 use std::fs;
+#[cfg(feature = "fs")]
 use std::io::Read;
+#[cfg(feature = "fs")]
 use std::path::{Path, PathBuf};
 
 use blake3::Hasher as Blake3;
@@ -42,6 +47,7 @@ pub struct FileEntry {
 }
 
 /// Stream a file once through both digesters. Returns (size, sha3, blake3).
+#[cfg(feature = "fs")]
 pub fn dual_digest_file(path: &Path) -> Result<(u64, [u8; 32], [u8; 32]), String> {
     let mut f = fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut sha3 = Sha3_256::new();
@@ -61,6 +67,7 @@ pub fn dual_digest_file(path: &Path) -> Result<(u64, [u8; 32], [u8; 32]), String
 }
 
 /// Walk files/directories into a deterministic (path-sorted) manifest map.
+#[cfg(feature = "fs")]
 pub fn collect_files(paths: &[PathBuf]) -> Result<BTreeMap<String, FileEntry>, String> {
     let mut map = BTreeMap::new();
     for p in paths {
@@ -79,6 +86,7 @@ pub fn collect_files(paths: &[PathBuf]) -> Result<BTreeMap<String, FileEntry>, S
     Ok(map)
 }
 
+#[cfg(feature = "fs")]
 fn insert_file(
     map: &mut BTreeMap<String, FileEntry>,
     path: &Path,
@@ -265,6 +273,7 @@ pub fn fold_path(mut node: Node, steps: &[MerkleStep]) -> Node {
 ///
 /// Passphrase resolution order: `passphrase_file` → `ORIGIN_NOTARY_PASSPHRASE`
 /// env → (None; the caller prompts if it can).
+#[cfg(feature = "fs")]
 pub fn load_seed_from_file(
     key: &Path,
     passphrase_file: Option<&Path>,
@@ -275,6 +284,7 @@ pub fn load_seed_from_file(
 
 /// Load the seed with an explicit passphrase value (already resolved from
 /// file/env/prompt by the caller).
+#[cfg(feature = "fs")]
 pub fn load_seed(key: &Path, passphrase: Option<&str>) -> Result<[u8; 32], String> {
     let raw = fs::read(key).map_err(|e| format!("cannot read key: {e}"))?;
     if raw.len() >= 4 && &raw[..4] == b"ORGB" {
@@ -290,12 +300,14 @@ pub fn load_seed(key: &Path, passphrase: Option<&str>) -> Result<[u8; 32], Strin
 }
 
 /// Is this key file an encrypted blob (i.e. will it need a passphrase)?
+#[cfg(feature = "fs")]
 pub fn is_encrypted_blob(key: &Path) -> Result<bool, String> {
     let head = fs::read(key).map_err(|e| format!("cannot read key: {e}"))?;
     Ok(head.len() >= 4 && &head[..4] == b"ORGB")
 }
 
 /// Resolve a passphrase: file → env → None (caller prompts if it can).
+#[cfg(feature = "fs")]
 pub fn resolve_passphrase(passphrase_file: Option<&Path>) -> Result<Option<String>, String> {
     if let Some(p) = passphrase_file {
         let text = fs::read_to_string(p).map_err(|e| format!("cannot read passphrase file: {e}"))?;
@@ -356,6 +368,7 @@ pub fn pubkey_bundle_json(seed: &[u8; 32]) -> Result<String, String> {
 
 /// Load `SignerPublicKeys` from a key file or a public bundle file.
 /// Exactly one must be present.
+#[cfg(feature = "fs")]
 pub fn load_signer_pks(
     key: Option<&Path>,
     passphrase_file: Option<&Path>,
@@ -415,13 +428,13 @@ pub struct SealedCheckpoint {
     pub sealed_at_utc: String,
 }
 
-/// Seal a manifest into a dual-hash Merkle checkpoint with a three-family
-/// proof (Ed25519+Falcon-1024 hybrid + SLH-DSA) under the ArchivalRoot
-/// policy. The checkpoint embeds the context so verifiers recover it.
-pub fn seal_checkpoint(
+/// Seal a manifest into a dual-hash Merkle checkpoint with an explicit UTC timestamp
+/// (pure/WASM-safe helper).
+pub fn seal_checkpoint_with_ts(
     files: &BTreeMap<String, FileEntry>,
     seed: &[u8; 32],
     context: &str,
+    sealed_at_utc: &str,
 ) -> Result<SealedCheckpoint, String> {
     let root = merkle_root(files)?;
     let identity = SigningIdentity::from_seed(seed, signing_domain())
@@ -429,13 +442,13 @@ pub fn seal_checkpoint(
     let (_slh_pk, slh_sk) = slh_keypair_from(seed)?;
 
     let checkpoint = format!(
-        "{{\"format\":\"{}\",\"files\":{},\"root_sha3_256\":\"{}\",\"root_blake3\":\"{}\",\"context\":{},\"sealed_at_utc\":\"{}\"}}",
+        "{{\"format\":\"{}\",\"files\":{},\"root_sha3_256\":\"{}\",\"root_blake3\":\"{}\",\"context\":{},\"sealed_at_utc\":{}}}",
         CHECKPOINT_FORMAT,
         files.len(),
         hex::encode(root.sha3),
         hex::encode(root.blake),
         json_str(context),
-        chrono::Utc::now().to_rfc3339(),
+        json_str(sealed_at_utc),
     );
 
     let proof = origin_envelope::sign_detached(
@@ -453,8 +466,21 @@ pub fn seal_checkpoint(
         root_sha3_hex: hex::encode(root.sha3),
         root_blake3_hex: hex::encode(root.blake),
         files: files.len(),
-        sealed_at_utc: chrono::Utc::now().to_rfc3339(),
+        sealed_at_utc: sealed_at_utc.to_string(),
     })
+}
+
+/// Seal a manifest into a dual-hash Merkle checkpoint with a three-family
+/// proof (Ed25519+Falcon-1024 hybrid + SLH-DSA) under the ArchivalRoot
+/// policy. The checkpoint embeds the context so verifiers recover it.
+#[cfg(feature = "fs")]
+pub fn seal_checkpoint(
+    files: &BTreeMap<String, FileEntry>,
+    seed: &[u8; 32],
+    context: &str,
+) -> Result<SealedCheckpoint, String> {
+    let ts = chrono::Utc::now().to_rfc3339();
+    seal_checkpoint_with_ts(files, seed, context, &ts)
 }
 
 /// Verify a checkpoint + armored proof against a manifest. Context is

@@ -1,0 +1,43 @@
+[package]
+name = "origin-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "All-in-one paranoid-grade Post-RSA & Post-Lattice suite CLI over origin-stack (init, pubkey, seal, open, sign, verify, inspect, shard, notary, scan, entropy)."
+
+[[bin]]
+name = "origin"
+path = "src/main.rs"
+
+[dependencies]
+origin-crypto-sdk.workspace = true
+origin-policy.workspace = true
+origin-identity.workspace = true
+origin-identity-fs.workspace = true
+origin-app.workspace = true
+origin-envelope.workspace = true
+origin-notary-core.workspace = true
+origin-memory.workspace = true
+origin-pass.workspace = true
+origin-guard.workspace = true
+origin-shield.workspace = true
+origin-inspector.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+rpassword.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true

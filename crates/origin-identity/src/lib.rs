@@ -34,7 +34,7 @@ use origin_crypto_sdk::pqc::slhdsa::{
 };
 use origin_crypto_sdk::prelude::{HybridSigningKeyBundle, MemoryTier};
 use sha3::{Digest, Sha3_256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const BUNDLE_MAGIC: &[u8; 4] = b"OIDB";
 const BUNDLE_VERSION: u8 = 0x01;
@@ -111,6 +111,11 @@ pub enum SubkeyDomain {
     Arca,
     Vallum,
     Cbom,
+    Account,
+    Memory,
+    Pass,
+    Contacts,
+    Ssh,
     Custom(&'static str),
 }
 
@@ -123,8 +128,54 @@ impl SubkeyDomain {
             Self::Arca => "origin/arca/v1".to_string(),
             Self::Vallum => "origin/vallum/v1".to_string(),
             Self::Cbom => "origin/cbom/v1".to_string(),
+            Self::Account => "origin/account/v1".to_string(),
+            Self::Memory => "origin/memory/v1".to_string(),
+            Self::Pass => "origin/pass/v1".to_string(),
+            Self::Contacts => "origin/contacts/v1".to_string(),
+            Self::Ssh => "origin/ssh/v1".to_string(),
             Self::Custom(name) => format!("origin/custom/{name}"),
         }
+    }
+}
+
+/// Zero-PII 16-digit Mullvad-style account number (`OIP-1`) derived from an identity's
+/// `SubkeyDomain::Account` seed. Zeroized on drop and redacted in `Debug`.
+#[derive(Clone)]
+pub struct AccountNumber {
+    digits: Zeroizing<String>,
+}
+
+impl fmt::Debug for AccountNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccountNumber([REDACTED])")
+    }
+}
+
+impl AccountNumber {
+    /// Raw 16-digit account number (no spaces).
+    pub fn compact(&self) -> &str {
+        &self.digits
+    }
+
+    /// Human-readable `XXXX XXXX XXXX XXXX` grouped format.
+    pub fn grouped(&self) -> String {
+        let b = self.digits.as_bytes();
+        format!(
+            "{} {} {} {}",
+            std::str::from_utf8(&b[0..4]).unwrap_or(""),
+            std::str::from_utf8(&b[4..8]).unwrap_or(""),
+            std::str::from_utf8(&b[8..12]).unwrap_or(""),
+            std::str::from_utf8(&b[12..16]).unwrap_or(""),
+        )
+    }
+
+    /// Blinded 64-hex-char server identifier (`BLAKE3("origin-acct-v1\0" || compact)`).
+    /// Safe to transmit to optional remote sync/relay services with zero PII or identity graph.
+    pub fn service_hash_hex(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"origin-acct-v1\0");
+        hasher.update(self.digits.as_bytes());
+        hasher.finalize().to_hex().to_string()
     }
 }
 
@@ -533,6 +584,25 @@ impl UnlockedIdentity {
         })
     }
 
+    /// Expose the raw 32-byte master seed strictly for transferring custody
+    /// to an isolated local `OACP-1` session daemon (`origin unlock`).
+    pub fn seed_bytes(&self) -> &[u8; 32] {
+        &self.seed
+    }
+
+    /// Derive the deterministic `OIP-1` 16-digit Mullvad-style account identifier.
+    pub fn derive_account(&self) -> Result<AccountNumber, IdentityError> {
+        let mut seed = self.derive_domain_seed(SubkeyDomain::Account)?;
+        let mut first_16 = [0u8; 16];
+        first_16.copy_from_slice(&seed[..16]);
+        seed.zeroize();
+        let n = u128::from_be_bytes(first_16) % 10_000_000_000_000_000u128;
+        first_16.zeroize();
+        Ok(AccountNumber {
+            digits: Zeroizing::new(format!("{n:016}")),
+        })
+    }
+
     /// Stable public identity fingerprint derived from a domain-separated
     /// subkey digest (never exposes raw master seed material).
     pub fn fingerprint(&self) -> [u8; 32] {
@@ -582,9 +652,9 @@ impl UnlockedIdentity {
 
     /// Reconstruct an [`UnlockedIdentity`] from any `threshold` valid shards.
     pub fn recover_from_shards(shards: &[RecoveryShard]) -> Result<Self, IdentityError> {
-        let first = shards.first().ok_or_else(|| {
-            IdentityError::InsufficientShards { have: 0, need: 2 }
-        })?;
+        let first = shards
+            .first()
+            .ok_or(IdentityError::InsufficientShards { have: 0, need: 2 })?;
         validate_shard_params(first.threshold, first.total)?;
         let threshold = first.threshold as usize;
         let total = first.total as usize;
@@ -757,9 +827,18 @@ mod tests {
         let arca = id.derive_domain_seed(SubkeyDomain::Arca).unwrap();
         let vallum = id.derive_domain_seed(SubkeyDomain::Vallum).unwrap();
         let cbom = id.derive_domain_seed(SubkeyDomain::Cbom).unwrap();
+        let account = id.derive_domain_seed(SubkeyDomain::Account).unwrap();
+        let memory = id.derive_domain_seed(SubkeyDomain::Memory).unwrap();
+        let pass = id.derive_domain_seed(SubkeyDomain::Pass).unwrap();
+        let contacts = id.derive_domain_seed(SubkeyDomain::Contacts).unwrap();
+        let ssh = id.derive_domain_seed(SubkeyDomain::Ssh).unwrap();
 
-        let uniq: BTreeSet<[u8; 32]> = [notary, seal, arca, vallum, cbom].into_iter().collect();
-        assert_eq!(uniq.len(), 5);
+        let uniq: BTreeSet<[u8; 32]> = [
+            notary, seal, arca, vallum, cbom, account, memory, pass, contacts, ssh,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(uniq.len(), 10);
 
         let kem = id.derive_kem_keys(SubkeyDomain::Seal).unwrap();
         let sig = id.derive_signing_keys(SubkeyDomain::Notary).unwrap();
@@ -767,6 +846,27 @@ mod tests {
             kem.suite_0004_pk.x25519,
             sig.hybrid.ed25519_pk().to_bytes()
         );
+    }
+
+    #[test]
+    fn account_number_is_deterministic_grouped_and_decoy_isolated() {
+        let primary = UnlockedIdentity::from_seed_unchecked([0x55u8; 32]);
+        let decoy = UnlockedIdentity::from_seed_unchecked([0x66u8; 32]);
+
+        let a1 = primary.derive_account().unwrap();
+        let a2 = primary.derive_account().unwrap();
+        let d = decoy.derive_account().unwrap();
+
+        assert_eq!(a1.compact().len(), 16);
+        assert!(a1.compact().chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(a1.grouped().len(), 19);
+        assert_eq!(a1.grouped().replace(' ', ""), a1.compact());
+        assert_eq!(a1.compact(), a2.compact());
+        assert_eq!(a1.service_hash_hex(), a2.service_hash_hex());
+        assert_eq!(a1.service_hash_hex().len(), 64);
+        assert_ne!(a1.compact(), d.compact());
+        assert_ne!(a1.service_hash_hex(), d.service_hash_hex());
+        assert_eq!(format!("{a1:?}"), "AccountNumber([REDACTED])");
     }
 
     #[test]

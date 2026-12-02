@@ -1,0 +1,21 @@
+[package]
+name = "origin-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared application use-cases and canonical wire schemas (PublicIdentityBundle, origin-backup-v1, HarnessRegistry) across Origin CLI, Guard, and Shield."
+
+[dependencies]
+origin-crypto-sdk.workspace = true
+origin-policy.workspace = true
+origin-identity.workspace = true
+origin-identity-fs.workspace = true
+origin-envelope.workspace = true
+origin-pass.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+zeroize.workspace = true

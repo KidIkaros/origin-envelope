@@ -57,11 +57,11 @@ const WRAP_AAD_LABEL: &[u8] = b"origin-envelope-wrap-v1";
 const CHUNK_AAD_LABEL: &[u8] = b"origin-envelope-chunk-v1";
 const SEALED_SIG_LABEL: &[u8] = b"origin-envelope-sealed-v1";
 
-const FLAG_HAS_SENDER_SIG: u8 = 0b0000_0010;
-const FLAG_PSK_MIXED: u8 = 0b0000_0100;
+pub(crate) const FLAG_HAS_SENDER_SIG: u8 = 0b0000_0010;
+pub(crate) const FLAG_PSK_MIXED: u8 = 0b0000_0100;
 const ALLOWED_FLAGS_MASK: u8 = FLAG_HAS_SENDER_SIG | FLAG_PSK_MIXED;
-const CHUNK_MORE: u8 = 0x00;
-const CHUNK_FINAL: u8 = 0x01;
+pub(crate) const CHUNK_MORE: u8 = 0x00;
+pub(crate) const CHUNK_FINAL: u8 = 0x01;
 
 const MAX_KEM_CT_BYTES: usize = 16 * 1024;
 const WRAPPED_CEK_LEN: usize = 32 + AEAD_TAG_SIZE; // 64 bytes
@@ -601,43 +601,13 @@ pub fn open(
         let mut sender_verified = false;
 
         if has_sender_sig {
-            if cur >= raw.len() {
-                return Err(EnvelopeError::Malformed);
-            }
-            let leg_count = raw[cur] as usize;
-            cur += 1;
-            if !(1..=2).contains(&leg_count) {
-                return Err(EnvelopeError::Malformed);
-            }
-            let mut sig_suites = Vec::with_capacity(leg_count);
-            let mut sig_blobs = Vec::with_capacity(leg_count);
-            for _ in 0..leg_count {
-                if cur + 6 > raw.len() {
-                    return Err(EnvelopeError::Malformed);
-                }
-                let suite = u16::from_be_bytes([raw[cur], raw[cur + 1]]);
-                let sig_len = u32::from_be_bytes([
-                    raw[cur + 2],
-                    raw[cur + 3],
-                    raw[cur + 4],
-                    raw[cur + 5],
-                ]) as usize;
-                if sig_len == 0 || sig_len > MAX_LEG_SIG_BYTES || cur + 6 + sig_len > raw.len() {
-                    return Err(EnvelopeError::Malformed);
-                }
-                cur += 6;
-                sig_suites.push(suite);
-                sig_blobs.push(&raw[cur..cur + sig_len]);
-                cur += sig_len;
-            }
-            if cur != raw.len() {
-                return Err(EnvelopeError::Malformed);
-            }
+            let parsed_sigs = parse_signature_trailer(&raw, cur)?;
+            let sig_suites: Vec<u16> = parsed_sigs.iter().map(|(s, _)| *s).collect();
 
             // Re-evaluate combined KEM + signature suites against policy before verifying sigs.
             let full_claim = VerificationClaim {
                 kem_suite: Some(parsed.kem_suite_id),
-                signature_suites: sig_suites.clone(),
+                signature_suites: sig_suites,
                 has_psk: psk.is_some(),
                 ..Default::default()
             };
@@ -647,7 +617,7 @@ pub fn open(
 
             if let Some(sender_pks) = expected_sender {
                 let sig_msg = sealed_signing_message(&header_hash, &stream_sha3, &stream_blake);
-                for (&suite, sig) in sig_suites.iter().zip(sig_blobs.iter()) {
+                for (suite, sig) in parsed_sigs {
                     let leg = verify_sealed_leg(suite, sig, &sig_msg, sender_pks)?;
                     sender_legs.push(leg);
                 }
@@ -679,25 +649,111 @@ pub fn open(
 
 // ── Internal Wire & Crypto Helpers ───────────────────────────────────────
 
-struct ParsedRecipient<'a> {
-    key_id: [u8; 16],
-    kem_ct: &'a [u8],
-    wrap_nonce: [u8; AEAD_NONCE_SIZE],
-    wrapped_cek: [u8; WRAPPED_CEK_LEN],
+pub(crate) struct ParsedRecipient<'a> {
+    pub(crate) key_id: [u8; 16],
+    pub(crate) kem_ct: &'a [u8],
+    pub(crate) wrap_nonce: [u8; AEAD_NONCE_SIZE],
+    pub(crate) wrapped_cek: [u8; WRAPPED_CEK_LEN],
 }
 
-struct ParsedHeader<'a> {
-    flags: u8,
-    kem_suite_id: u16,
-    aead_id: u16,
-    chunk_size: u32,
-    base_nonce: [u8; AEAD_NONCE_SIZE],
-    context: Vec<u8>,
-    recipients: Vec<ParsedRecipient<'a>>,
-    chunks_start: usize,
+pub(crate) struct ParsedHeader<'a> {
+    pub(crate) flags: u8,
+    pub(crate) kem_suite_id: u16,
+    pub(crate) aead_id: u16,
+    pub(crate) chunk_size: u32,
+    pub(crate) base_nonce: [u8; AEAD_NONCE_SIZE],
+    pub(crate) context: Vec<u8>,
+    pub(crate) recipients: Vec<ParsedRecipient<'a>>,
+    pub(crate) chunks_start: usize,
 }
 
-fn parse_sealed_header<'a>(raw: &'a [u8]) -> Result<ParsedHeader<'a>, EnvelopeError> {
+fn parse_signature_trailer(raw: &[u8], mut cur: usize) -> Result<Vec<(u16, &[u8])>, EnvelopeError> {
+    if cur >= raw.len() {
+        return Err(EnvelopeError::Malformed);
+    }
+    let leg_count = raw[cur] as usize;
+    cur += 1;
+    if !(1..=2).contains(&leg_count) {
+        return Err(EnvelopeError::Malformed);
+    }
+    let mut legs = Vec::with_capacity(leg_count);
+    for _ in 0..leg_count {
+        if cur + 6 > raw.len() {
+            return Err(EnvelopeError::Malformed);
+        }
+        let suite = u16::from_be_bytes([raw[cur], raw[cur + 1]]);
+        let sig_len =
+            u32::from_be_bytes([raw[cur + 2], raw[cur + 3], raw[cur + 4], raw[cur + 5]]) as usize;
+        if sig_len == 0 || sig_len > MAX_LEG_SIG_BYTES || cur + 6 + sig_len > raw.len() {
+            return Err(EnvelopeError::Malformed);
+        }
+        cur += 6;
+        legs.push((suite, &raw[cur..cur + sig_len]));
+        cur += sig_len;
+    }
+    if cur != raw.len() {
+        return Err(EnvelopeError::Malformed);
+    }
+    Ok(legs)
+}
+
+/// Inspect structural metadata of a `SealedPayload` (`kind = 0x02`) without any secret key.
+pub(crate) fn inspect_sealed_bytes(
+    raw: &[u8],
+    armored: bool,
+) -> Result<crate::EnvelopeInspection, EnvelopeError> {
+    let parsed = parse_sealed_header(raw)?;
+    let has_sender_sig = (parsed.flags & FLAG_HAS_SENDER_SIG) != 0;
+    let has_psk = (parsed.flags & FLAG_PSK_MIXED) != 0;
+
+    let mut cur = parsed.chunks_start;
+    let max_ct = parsed.chunk_size as usize + AEAD_TAG_SIZE;
+    loop {
+        if cur + 5 > raw.len() {
+            return Err(EnvelopeError::Malformed);
+        }
+        let chunk_flag = raw[cur];
+        if chunk_flag != CHUNK_MORE && chunk_flag != CHUNK_FINAL {
+            return Err(EnvelopeError::Malformed);
+        }
+        let ct_len = u32::from_be_bytes([raw[cur + 1], raw[cur + 2], raw[cur + 3], raw[cur + 4]])
+            as usize;
+        if ct_len < AEAD_TAG_SIZE || ct_len > max_ct || cur + 5 + ct_len > raw.len() {
+            return Err(EnvelopeError::Malformed);
+        }
+        cur += 5 + ct_len;
+        if chunk_flag == CHUNK_FINAL {
+            break;
+        }
+    }
+
+    let signature_suites = if has_sender_sig {
+        parse_signature_trailer(raw, cur)?
+            .into_iter()
+            .map(|(suite, _)| suite)
+            .collect()
+    } else if cur != raw.len() {
+        return Err(EnvelopeError::Malformed);
+    } else {
+        Vec::new()
+    };
+
+    Ok(crate::EnvelopeInspection {
+        format_version: FORMAT_VERSION,
+        kind: crate::EnvelopeKind::SealedPayload,
+        armored,
+        kem_suite_id: Some(parsed.kem_suite_id),
+        aead_id: Some(parsed.aead_id),
+        recipient_key_ids: parsed.recipients.iter().map(|r| r.key_id).collect(),
+        has_psk,
+        has_sender_sig,
+        signature_suites,
+        context: parsed.context,
+        chunk_size: Some(parsed.chunk_size),
+    })
+}
+
+pub(crate) fn parse_sealed_header<'a>(raw: &'a [u8]) -> Result<ParsedHeader<'a>, EnvelopeError> {
     // 43 bytes minimum up through context_len
     if raw.len() < 4 || &raw[..4] != MAGIC {
         return Err(EnvelopeError::BadMagic);

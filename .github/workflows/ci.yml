@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Clippy, Workspace Tests, WASM & Shield JS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Lint with Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run release workspace tests
+        run: cargo test --release --workspace
+
+      - name: Verify zero-I/O WASM crates
+        run: |
+          cargo check --target wasm32-unknown-unknown -p origin-policy
+          cargo check --target wasm32-unknown-unknown -p origin-identity --features wasm
+          cargo check --target wasm32-unknown-unknown -p origin-envelope --features wasm
+          cargo check --target wasm32-unknown-unknown -p origin-memory --features wasm
+          cargo check --target wasm32-unknown-unknown -p origin-pass --features wasm
+          cargo check --target wasm32-unknown-unknown -p origin-notary-core --no-default-features --features wasm
+
+      - name: Syntax-check Origin Shield JS & UI invariants
+        run: |
+          node --check crates/origin-shield/src/ui/app.js
+          if grep -nE 'onclick=.*JSON\.stringify' crates/origin-shield/src/ui/app.js; then
+            echo "ERROR: unescaped JSON.stringify inside inline onclick attribute"
+            exit 1
+          fi

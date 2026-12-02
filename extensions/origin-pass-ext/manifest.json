@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Origin Pass — Sovereign Autofill",
+  "version": "0.1.0",
+  "description": "Zero-cloud password & TOTP autofill bridged to Origin Shield via Native Messaging.",
+  "permissions": [
+    "nativeMessaging",
+    "activeTab",
+    "scripting",
+    "clipboardWrite"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Origin Pass Autofill (Ctrl+Shift+L)"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+L",
+        "mac": "Command+Shift+L"
+      },
+      "description": "Open Origin Pass autofill popup"
+    }
+  }
+}

@@ -248,6 +248,97 @@ pub struct VerifiedMetadata {
     pub context: Vec<u8>,
 }
 
+/// Top-level `OENV` wire kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeKind {
+    DetachedProof,
+    SealedPayload,
+}
+
+/// Zero-key structural metadata returned by [`inspect`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvelopeInspection {
+    pub format_version: u8,
+    pub kind: EnvelopeKind,
+    pub armored: bool,
+    pub kem_suite_id: Option<u16>,
+    pub aead_id: Option<u16>,
+    pub recipient_key_ids: Vec<[u8; 16]>,
+    pub has_psk: bool,
+    pub has_sender_sig: bool,
+    pub signature_suites: Vec<u16>,
+    pub context: Vec<u8>,
+    pub chunk_size: Option<u32>,
+}
+
+/// Inspect an `OENV` artifact (`DetachedProof` or `SealedPayload`, raw binary
+/// or ASCII-armored) **without any secret key**. Validates headers, field bounds,
+/// and exact buffer length, returning the declared suites, recipient key IDs,
+/// flags, and context.
+pub fn inspect(input: &[u8]) -> Result<EnvelopeInspection, EnvelopeError> {
+    let armored = std::str::from_utf8(input)
+        .map(|s| s.trim_start().starts_with(ARMOR_BEGIN))
+        .unwrap_or(false);
+    let raw = dearmor_if_needed(input)?;
+    if raw.len() < 8 || &raw[..4] != MAGIC {
+        return Err(EnvelopeError::BadMagic);
+    }
+    let version = raw[4];
+    if version != FORMAT_VERSION {
+        return Err(EnvelopeError::UnsupportedVersion(version));
+    }
+    match raw[5] {
+        KIND_DETACHED_PROOF => inspect_detached_bytes(&raw, armored),
+        KIND_SEALED_PAYLOAD => sealed::inspect_sealed_bytes(&raw, armored),
+        _ => Err(EnvelopeError::Malformed),
+    }
+}
+
+fn inspect_detached_bytes(raw: &[u8], armored: bool) -> Result<EnvelopeInspection, EnvelopeError> {
+    let leg_count = raw[6] as usize;
+    if !(1..=3).contains(&leg_count) || (raw[7] & 0xFE) != 0 {
+        return Err(EnvelopeError::Malformed);
+    }
+    let mut cur = 8usize;
+    let mut signature_suites = Vec::with_capacity(leg_count);
+    for _ in 0..leg_count {
+        if cur + 6 > raw.len() {
+            return Err(EnvelopeError::Malformed);
+        }
+        let suite = u16::from_be_bytes([raw[cur], raw[cur + 1]]);
+        let len = u32::from_be_bytes([raw[cur + 2], raw[cur + 3], raw[cur + 4], raw[cur + 5]])
+            as usize;
+        if len == 0 || len > MAX_LEG_SIG_BYTES || cur + 6 + len > raw.len() {
+            return Err(EnvelopeError::Malformed);
+        }
+        signature_suites.push(suite);
+        cur += 6 + len;
+    }
+    if cur + 4 > raw.len() {
+        return Err(EnvelopeError::Malformed);
+    }
+    let ctx_len = u32::from_be_bytes([raw[cur], raw[cur + 1], raw[cur + 2], raw[cur + 3]]) as usize;
+    cur += 4;
+    if ctx_len > MAX_CONTEXT_BYTES || cur + ctx_len + 64 != raw.len() {
+        return Err(EnvelopeError::Malformed);
+    }
+    let context = raw[cur..cur + ctx_len].to_vec();
+
+    Ok(EnvelopeInspection {
+        format_version: FORMAT_VERSION,
+        kind: EnvelopeKind::DetachedProof,
+        armored,
+        kem_suite_id: None,
+        aead_id: None,
+        recipient_key_ids: Vec::new(),
+        has_psk: false,
+        has_sender_sig: true,
+        signature_suites,
+        context,
+        chunk_size: None,
+    })
+}
+
 /// Produce a detached proof over `payload`.
 ///
 /// - One Ed25519+Falcon-1024 hybrid leg is always produced.
@@ -603,13 +694,25 @@ pub(crate) fn dearmor_if_needed(proof: &[u8]) -> Result<Vec<u8>, EnvelopeError> 
         return Ok(proof.to_vec());
     }
     if let Ok(text) = std::str::from_utf8(proof) {
-        if text.trim_start().starts_with(ARMOR_BEGIN) {
+        let non_empty: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if non_empty.first() == Some(&ARMOR_BEGIN) {
+            if non_empty.len() < 3 || non_empty.last() != Some(&ARMOR_END) {
+                return Err(EnvelopeError::Malformed);
+            }
+            let inner = &non_empty[1..non_empty.len() - 1];
+            if inner.iter().any(|l| l.starts_with("-----")) {
+                return Err(EnvelopeError::Malformed);
+            }
             use base64::Engine as _;
-            let body: String = text
-                .lines()
-                .filter(|l| !l.trim().starts_with("-----"))
+            let cleaned: String = inner
+                .iter()
+                .flat_map(|l| l.chars())
+                .filter(|c| !c.is_whitespace())
                 .collect();
-            let cleaned: String = body.chars().filter(|c| !c.is_whitespace()).collect();
             return base64::engine::general_purpose::STANDARD
                 .decode(cleaned.as_bytes())
                 .map_err(|_| EnvelopeError::Malformed);
@@ -815,5 +918,59 @@ mod tests {
             md.legs,
             vec![LegVerdict::Ed25519Falcon1024, LegVerdict::SlhDsa]
         );
+    }
+
+    #[test]
+    fn inspect_detached_and_sealed_without_secret_keys() {
+        let id = identity();
+        let (_slh_pk, slh_sk) = slh_keypair(&[9u8; 32]).unwrap();
+        let proof = sign_detached(&mut payload(b"release"), &id, Some(&slh_sk), b"v0.4", true).unwrap();
+        let info = inspect(&proof).unwrap();
+        assert_eq!(info.kind, EnvelopeKind::DetachedProof);
+        assert!(info.armored);
+        assert_eq!(info.signature_suites, vec![SUITE_ED25519_FALCON1024, SUITE_SLH_DSA]);
+        assert_eq!(info.context, b"v0.4");
+        assert!(info.kem_suite_id.is_none());
+
+        // Sealed Suite 0x0004 with PSK and 3-family sender sig
+        let (pk, _sk) =
+            origin_crypto_sdk::kem::hybrid::X25519NtruHqcKem::generate_keypair_from_seed(&[5u8; 32])
+                .unwrap();
+        let mut sealed_bytes = Vec::new();
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::from_seed([4u8; 32]);
+        let opts = SealOptions {
+            context: b"seal-ctx",
+            psk: Some(b"psk"),
+            chunk_size: 64,
+            armor: true,
+        };
+        seal(
+            &mut payload(b"top secret"),
+            &mut sealed_bytes,
+            &[RecipientPublicKey::X25519NtruHqc(pk)],
+            Some((&id, Some(ArchivalSignerKey::Slh128f(&slh_sk)))),
+            &mut rng,
+            &opts,
+        )
+        .unwrap();
+
+        let sealed_info = inspect(&sealed_bytes).unwrap();
+        assert_eq!(sealed_info.kind, EnvelopeKind::SealedPayload);
+        assert!(sealed_info.armored);
+        assert_eq!(sealed_info.kem_suite_id, Some(0x0004));
+        assert_eq!(sealed_info.aead_id, Some(AEAD_CHACHA20_BLAKE3));
+        assert_eq!(sealed_info.recipient_key_ids.len(), 1);
+        assert!(sealed_info.has_psk);
+        assert!(sealed_info.has_sender_sig);
+        assert_eq!(
+            sealed_info.signature_suites,
+            vec![SUITE_ED25519_FALCON1024, SUITE_SLH_DSA]
+        );
+        assert_eq!(sealed_info.context, b"seal-ctx");
+
+        // Truncated armored and raw inputs rejected
+        assert!(inspect(&sealed_bytes[..sealed_bytes.len() - 10]).is_err());
+        let raw_sealed = dearmor_if_needed(&sealed_bytes).unwrap();
+        assert!(inspect(&raw_sealed[..raw_sealed.len() - 10]).is_err());
     }
 }

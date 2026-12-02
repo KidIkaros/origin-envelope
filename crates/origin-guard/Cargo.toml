@@ -1,0 +1,32 @@
+[package]
+name = "origin-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-server AI agent credential firewall: encrypted secret slots, offline-verifiable PQ signed grants, loopback secret-injection proxy, chained notarized audit logs, and agent hygiene scanning."
+
+[dependencies]
+origin-crypto-sdk.workspace = true
+origin-identity.workspace = true
+origin-envelope.workspace = true
+origin-policy.workspace = true
+origin-memory.workspace = true
+origin-identity-fs.workspace = true
+origin-app.workspace = true
+blake3.workspace = true
+sha3.workspace = true
+hex.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "net", "time"] }
+
+[dev-dependencies]
+proptest.workspace = true

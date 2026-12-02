@@ -7,6 +7,12 @@ members = [
     "crates/origin-envelope",
     "crates/origin-notary-core",
     "crates/origin-notary",
+    "crates/origin-app",
+    "crates/origin-memory",
+    "crates/origin-pass",
+    "crates/origin-guard",
+    "crates/origin-shield",
+    "crates/origin-cli",
 ]
 
 [workspace.package]
@@ -16,23 +22,38 @@ license = "Apache-2.0"
 authors = ["Origin Contributors"]
 
 [workspace.dependencies]
-origin-crypto-sdk = { version = "=0.9.0", default-features = false, features = ["ml-kem", "slh-dsa", "hqc"] }
+# Local sibling checkout until OriginSDK tag v0.9.0 is pushed to GitHub; switch to
+# git = "https://github.com/KidIkaros/OriginSDK.git", tag = "v0.9.0" before pushing.
+origin-crypto-sdk = { path = "../origin-crypto-sdk", default-features = false, features = ["ml-kem", "slh-dsa", "hqc"] }
 origin-policy = { path = "crates/origin-policy" }
 origin-identity = { path = "crates/origin-identity" }
+origin-identity-fs = { path = "crates/origin-identity-fs" }
 origin-envelope = { path = "crates/origin-envelope" }
 origin-notary-core = { path = "crates/origin-notary-core" }
+origin-app = { path = "crates/origin-app" }
+origin-memory = { path = "crates/origin-memory" }
+origin-pass = { path = "crates/origin-pass" }
+origin-guard = { path = "crates/origin-guard" }
+origin-shield = { path = "crates/origin-shield" }
+origin-inspector = { package = "origin-cbom", git = "https://github.com/KidIkaros/origin-cbom.git", rev = "cbed3cb0afeabeac1dc2867becce2a80827e63f9" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+subtle = "2"
 blake3 = "1"
 sha3 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 rand = "=0.8.7"
 zeroize = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+ratatui = "0.29"
+crossterm = "0.28"
+rpassword = "7"
 tempfile = "3"
 proptest = "1.5"
-
-# Local development: resolve the SDK to the sibling checkout.
-[patch.crates-io]
-origin-crypto-sdk = { path = "../origin-crypto-sdk" }
 
 # Optimize external crypto dependencies (keccak, sha3, slh-dsa, hqc-kem, argon2)
 # during tests so SLH-DSA-128s and proptest suites complete in seconds.

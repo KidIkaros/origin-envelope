@@ -1,0 +1,22 @@
+[package]
+name = "origin-pass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Human-only encrypted password + TOTP vault (OGPV v1) and petname contacts book (OGCV v1), WASM-clean and decoy-isolated."
+
+[features]
+wasm = ["origin-crypto-sdk/wasm", "origin-identity/wasm"]
+
+[dependencies]
+origin-crypto-sdk.workspace = true
+origin-identity.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

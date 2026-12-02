@@ -1,0 +1,18 @@
+[package]
+name = "origin-shield-desktop"
+version = "0.4.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Origin Contributors"]
+description = "Desktop system-tray companion wrapping Origin Shield and OACP-1 vault lock controls."
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+origin-shield = { path = "../../crates/origin-shield" }
+origin-guard = { path = "../../crates/origin-guard" }
+origin-identity-fs = { path = "../../crates/origin-identity-fs" }
