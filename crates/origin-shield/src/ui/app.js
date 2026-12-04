@@ -407,6 +407,7 @@ function switchTab(tab) {
   if (tab === 'network') loadTunnelIdentity();
   if (tab === 'harnesses') loadHarnesses();
   if (tab === 'studio') { loadNotaryList(); toggleOcraKeySource(); }
+  if (tab === 'release') loadReleaseStatus();
 }
 
 function updateWizTierWarning() {
@@ -2930,3 +2931,238 @@ bootstrapToken().then(() => {
   // fallback for when SSE is down (R-2 — one timer, not three).
   setInterval(() => { if (!APP.sse) refreshAll(false); }, 5000);
 });
+
+// ── Release Root ──────────────────────────────────────────────────────────
+// The release root is standalone: never derived from the vault, custodied as
+// its own encrypted blob at $ORIGIN_HOME/release/. The ceremony phrase is
+// held in REL_PHRASE only for the lifetime of the ceremony modal and nulled
+// on close — the API is the only other place it ever exists.
+let REL_PHRASE = null;
+let REL_CONFIRM_POS = [];
+
+async function loadReleaseStatus() {
+  const body = document.getElementById('release-status-body');
+  const cer = document.getElementById('release-ceremony-body');
+  if (!body) return;
+  try {
+    const st = await api('GET', '/api/release/status');
+    if (st.initialized) {
+      body.innerHTML =
+        '<div class="kv"><span>Status</span><b style="color:var(--ok,#3fb96b)">Initialized</b></div>' +
+        '<div class="kv"><span>Root fingerprint</span><code class="mono" style="word-break:break-all">' + esc(st.fingerprint || '?') + '</code></div>' +
+        '<div class="kv"><span>Key blob</span><code class="mono">' + esc(st.blob_path) + '</code></div>' +
+        '<div class="kv"><span>Public bundle</span><code class="mono">' + esc(st.pubkey_path) + '</code></div>' +
+        '<div class="sub" style="margin-top:6px">The fingerprint above is the continuity anchor consumers pin. Publish the public bundle alongside releases.</div>';
+      cer.innerHTML =
+        '<div class="sub">A release root already exists. Generation is a one-time ceremony &mdash; refusing to overwrite is deliberate.</div>' +
+        '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">' +
+        '<button onclick="releaseExportPhrase()">Re-print recovery phrase</button>' +
+        '<button onclick="releaseRecoverInfo()">About recovery</button></div>';
+    } else {
+      body.innerHTML = '<div class="kv"><span>Status</span><b>Not initialized</b></div>' +
+        '<div class="sub" style="margin-top:6px">No release root exists yet in this $ORIGIN_HOME.</div>';
+      cer.innerHTML =
+        '<div class="field"><label for="rel-keygen-pass">Passphrase for the key blob</label><input id="rel-keygen-pass" type="password" autocomplete="off"></div>' +
+        '<div class="field"><label for="rel-keygen-pass2">Repeat passphrase</label><input id="rel-keygen-pass2" type="password" autocomplete="off"></div>' +
+        '<div class="sub" style="margin-bottom:8px">The passphrase encrypts the operational blob only. The recovery phrase &mdash; shown next, once &mdash; is the root of last resort and can re-encrypt a fresh blob without it.</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+        '<button class="primary" onclick="releaseKeygen()">Generate release root</button>' +
+        '<button onclick="releaseRecoverOpen()">Recover from phrase instead</button></div>';
+    }
+  } catch (e) {
+    body.innerHTML = '<div class="sub">Cannot load release status: ' + esc(e.message || String(e)) + '</div>';
+  }
+}
+
+function relPhraseGridHtml(phrase) {
+  let cells = '';
+  for (let i = 0; i < phrase.length; i++) {
+    cells += '<div class="rel-ph-cell"><span class="rel-ph-n">' + (i + 1) + '</span><span class="rel-ph-c">' + esc(phrase[i]) + '</span></div>';
+  }
+  return '<div class="rel-ph-grid">' + cells + '</div>';
+}
+
+function relWipePhrase() {
+  REL_PHRASE = null;
+  REL_CONFIRM_POS = [];
+  const pp = document.getElementById('print-phrase');
+  if (pp) pp.remove();
+}
+
+async function releaseKeygen() {
+  const p1 = document.getElementById('rel-keygen-pass').value;
+  const p2 = document.getElementById('rel-keygen-pass2').value;
+  if (p1.length < 8) return toast('Passphrase must be at least 8 characters', true);
+  if (p1 !== p2) return toast('Passphrases do not match', true);
+  try {
+    const r = await api('POST', '/api/release/keygen', { passphrase: p1 });
+    document.getElementById('rel-keygen-pass').value = '';
+    document.getElementById('rel-keygen-pass2').value = '';
+    relShowCeremony(r.phrase, r.fingerprint);
+  } catch (e) {
+    toast('Keygen failed: ' + (e.message || e), true);
+  }
+}
+
+function relShowCeremony(phrase, fingerprint) {
+  REL_PHRASE = phrase.slice();
+  const grid = relPhraseGridHtml(REL_PHRASE);
+  openModal('Release-root recovery phrase — shown once',
+    '<div class="sub" style="margin-bottom:8px"><b>This is the only copy that will ever be displayed as a set.</b> ' +
+    'Print this screen or transcribe the 24 symbols in order. The paper is the root of last resort: it rebuilds the key even if the passphrase and every blob copy are lost.</div>' +
+    grid +
+    '<div class="sub" style="margin-top:8px">Fingerprint of the new root (verify it later against anything claiming to be this key):<br><code class="mono" style="word-break:break-all">' + esc(fingerprint) + '</code></div>',
+    '<button onclick="relPrintPhrase()">Print</button>' +
+    '<button class="primary" onclick="relBeginConfirm()">I have it on paper</button>');
+}
+
+function relPrintPhrase() {
+  if (!REL_PHRASE) return;
+  let pp = document.getElementById('print-phrase');
+  if (!pp) {
+    pp = document.createElement('div');
+    pp.id = 'print-phrase';
+    document.body.appendChild(pp);
+  }
+  let rows = '<h2>Origin release-root recovery phrase</h2><table>';
+  for (let i = 0; i < REL_PHRASE.length; i += 4) {
+    rows += '<tr>';
+    for (let j = i; j < Math.min(i + 4, REL_PHRASE.length); j++) {
+      rows += '<td><span class="n">' + (j + 1) + '</span> <span class="c">' + esc(REL_PHRASE[j]) + '</span></td>';
+    }
+    rows += '</tr>';
+  }
+  rows += '</table><p>Store this paper where only you control it. It is the seed of the release-signing root.</p>';
+  pp.innerHTML = rows;
+  window.print();
+}
+
+function relBeginConfirm() {
+  if (!REL_PHRASE) return closeModal(true);
+  const positions = [];
+  while (positions.length < 3) {
+    const x = Math.floor(Math.random() * REL_PHRASE.length);
+    if (!positions.includes(x)) positions.push(x);
+  }
+  positions.sort((a, b) => a - b);
+  REL_CONFIRM_POS = positions;
+  let inputs = '';
+  positions.forEach((pos, k) => {
+    inputs += '<div class="field"><label for="rel-cf-' + k + '">Symbol at position ' + (pos + 1) + '</label><input id="rel-cf-' + k + '" autocomplete="off" maxlength="4"></div>';
+  });
+  openModal('Confirm transcription',
+    '<div class="sub" style="margin-bottom:8px">Enter the symbols from your paper copy. Errors are caught now, not at disaster time.</div>' + inputs,
+    '<button onclick="relShowCeremonyAgain()">Back to phrase</button>' +
+    '<button class="primary" onclick="relCheckConfirm()">Confirm</button>');
+}
+
+function relShowCeremonyAgain() {
+  if (!REL_PHRASE) return closeModal(true);
+  const fp = '(unchanged — same key)';
+  relShowCeremony(REL_PHRASE, fp);
+}
+
+function relCheckConfirm() {
+  if (!REL_PHRASE) return closeModal(true);
+  for (let k = 0; k < REL_CONFIRM_POS.length; k++) {
+    const v = (document.getElementById('rel-cf-' + k).value || '').trim();
+    if (v !== REL_PHRASE[REL_CONFIRM_POS[k]]) {
+      toast('Position ' + (REL_CONFIRM_POS[k] + 1) + ' does not match — check your copy and try again', true);
+      return;
+    }
+  }
+  relWipePhrase();
+  closeModal(true);
+  toast('Release root initialized and transcription confirmed');
+  loadReleaseStatus();
+}
+
+async function releaseExportPhrase() {
+  openModal('Re-print recovery phrase',
+    '<div class="field"><label for="rel-exp-pass">Release-root passphrase</label><input id="rel-exp-pass" type="password" autocomplete="off"></div>',
+    '<button onclick="closeModal()">Cancel</button><button class="primary" onclick="releaseExportPhraseGo()">Show phrase</button>');
+}
+
+async function releaseExportPhraseGo() {
+  const pw = document.getElementById('rel-exp-pass').value;
+  try {
+    const r = await api('POST', '/api/release/export-phrase', { passphrase: pw });
+    REL_PHRASE = r.phrase.slice();
+    openModal('Recovery phrase',
+      '<div class="sub" style="margin-bottom:8px">Print or verify against your paper copy, then close. This view is not stored.</div>' +
+      relPhraseGridHtml(REL_PHRASE),
+      '<button onclick="relPrintPhrase()">Print</button><button class="primary" onclick="relWipePhrase();closeModal(true)">Done</button>');
+  } catch (e) {
+    toast('Export failed: ' + (e.message || e), true);
+  }
+}
+
+function releaseRecoverInfo() {
+  openModal('About recovery',
+    '<div class="sub">Recovery rebuilds the release root from the 24-symbol phrase and re-encrypts it under a fresh passphrase. ' +
+    'Because a root already exists here, recovery is refused — it never overwrites. To rotate or rebuild deliberately, remove the blob by hand first.</div>',
+    '<button class="primary" onclick="closeModal(true)">Close</button>');
+}
+
+function releaseRecoverOpen() {
+  openModal('Recover release root from phrase',
+    '<div class="field"><label for="rel-rec-phrase">Recovery phrase (24 symbols, any spacing)</label><textarea id="rel-rec-phrase" rows="3" autocomplete="off"></textarea></div>' +
+    '<div class="field"><label for="rel-rec-pass">New passphrase for the blob</label><input id="rel-rec-pass" type="password" autocomplete="off"></div>',
+    '<button onclick="closeModal()">Cancel</button><button class="primary" onclick="releaseRecoverGo()">Recover</button>');
+}
+
+async function releaseRecoverGo() {
+  const phrase = document.getElementById('rel-rec-phrase').value;
+  const pw = document.getElementById('rel-rec-pass').value;
+  try {
+    const r = await api('POST', '/api/release/recover', { phrase, passphrase: pw });
+    closeModal(true);
+    openModal('Recovery complete',
+      '<div class="sub">Recovered root fingerprint:</div><code class="mono" style="word-break:break-all">' + esc(r.fingerprint) + '</code>' +
+      '<div class="sub" style="margin-top:8px">' + esc(r.verify_hint || '') + '</div>',
+      '<button class="primary" onclick="closeModal(true)">Done</button>');
+    loadReleaseStatus();
+  } catch (e) {
+    toast('Recovery failed: ' + (e.message || e), true);
+  }
+}
+
+async function releaseSign() {
+  const manifest = document.getElementById('rel-sign-manifest').value.trim();
+  const pw = document.getElementById('rel-sign-pass').value;
+  const out = document.getElementById('rel-sign-out');
+  if (!manifest) return toast('Manifest path required', true);
+  out.textContent = 'Signing…';
+  try {
+    const r = await api('POST', '/api/release/sign', { passphrase: pw, manifest_path: manifest });
+    document.getElementById('rel-sign-pass').value = '';
+    out.innerHTML = 'Proof written: <code class="mono">' + esc(r.proof_path) + '</code>';
+    toast('Manifest signed');
+  } catch (e) {
+    out.textContent = '';
+    toast('Sign failed: ' + (e.message || e), true);
+  }
+}
+
+async function releaseVerify() {
+  const manifest = document.getElementById('rel-verify-manifest').value.trim();
+  const files = document.getElementById('rel-verify-files').value.trim();
+  const out = document.getElementById('rel-verify-out');
+  if (!manifest) return toast('Manifest path required', true);
+  out.textContent = 'Verifying…';
+  try {
+    const body = { manifest_path: manifest };
+    if (files) body.files_dir = files;
+    const r = await api('POST', '/api/release/verify', body);
+    let html = '<div class="kv"><span>Verdict</span><b style="color:' + (r.ok ? 'var(--ok,#3fb96b)' : 'var(--err,#d05a5a)') + '">' + (r.ok ? 'VERIFIED' : 'DRIFT / MISSING ARTIFACTS') + '</b></div>' +
+      '<div class="kv"><span>Project</span><b>' + esc(r.project) + ' ' + esc(r.version) + ' (' + esc(r.tag) + ')</b></div>' +
+      '<div class="kv"><span>Legs</span><span class="sub">' + esc((r.legs || []).join(' + ')) + '</span></div>' +
+      '<div class="kv"><span>Root fingerprint</span><code class="mono" style="word-break:break-all">' + esc(r.root_key_fingerprint) + '</code></div>';
+    if (r.artifacts && r.artifacts.length) {
+      html += '<div class="sub" style="margin-top:6px">' + r.artifacts.map(a => esc(a.name) + ': ' + esc(a.status)).join(' · ') + '</div>';
+    }
+    out.innerHTML = html;
+  } catch (e) {
+    out.innerHTML = '<b style="color:var(--err,#d05a5a)">DOES NOT VERIFY</b><div class="sub">' + esc(e.message || String(e)) + '</div>';
+  }
+}

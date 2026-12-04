@@ -1309,3 +1309,55 @@ details.adv[open] summary { margin-bottom: 10px; color: var(--fg); }
 @media (max-width: 520px) {
   .stats-grid { grid-template-columns: 1fr; }
 }
+
+/* ── Release Root ceremony ─────────────────────────────────────────── */
+.rel-ph-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin: 12px 0;
+}
+.rel-ph-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line, #2a3342);
+  border-radius: 8px;
+  background: var(--panel-2, #141a24);
+}
+.rel-ph-n {
+  font-size: 11px;
+  opacity: 0.55;
+  min-width: 18px;
+}
+.rel-ph-c {
+  font-size: 20px;
+  line-height: 1;
+}
+.kv {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  margin: 4px 0;
+}
+.kv > span:first-child {
+  min-width: 130px;
+  opacity: 0.65;
+  font-size: 12px;
+}
+
+/* Print: only the recovery phrase page is visible. */
+#print-phrase { display: none; }
+@media print {
+  body > * { display: none !important; }
+  body > #print-phrase {
+    display: block !important;
+    color: #000;
+    font-family: serif;
+    padding: 24px;
+  }
+  #print-phrase table { border-collapse: collapse; margin: 18px 0; }
+  #print-phrase td { border: 1px solid #000; padding: 10px 16px; font-size: 22px; }
+  #print-phrase .n { font-size: 12px; color: #444; margin-right: 8px; }
+}

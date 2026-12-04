@@ -19,6 +19,7 @@
 mod api_engines;
 mod api_shield;
 mod api_studio;
+mod api_release;
 mod api_vault;
 mod telemetry;
 
@@ -122,6 +123,12 @@ pub const API_ROUTES: &[ApiRoute] = &[
     ApiRoute { method: "POST", path: "/api/presence/heartbeat", authority: Authority::Session },
     ApiRoute { method: "POST", path: "/api/session", authority: Authority::Bootstrap },
     ApiRoute { method: "GET", path: "/api/telemetry", authority: Authority::Session },
+    ApiRoute { method: "GET", path: "/api/release/status", authority: Authority::Session },
+    ApiRoute { method: "POST", path: "/api/release/keygen", authority: Authority::Session },
+    ApiRoute { method: "POST", path: "/api/release/export-phrase", authority: Authority::Session },
+    ApiRoute { method: "POST", path: "/api/release/recover", authority: Authority::Session },
+    ApiRoute { method: "POST", path: "/api/release/sign", authority: Authority::Presence },
+    ApiRoute { method: "POST", path: "/api/release/verify", authority: Authority::Session },
     ApiRoute { method: "POST", path: "/api/telemetry/probe", authority: Authority::Session },
     ApiRoute { method: "GET", path: "/api/memory/quarantine", authority: Authority::Session },
     ApiRoute { method: "GET", path: "/api/memory/list", authority: Authority::Session },
@@ -1438,6 +1445,12 @@ fn route_api(
         ("GET", "/api/jobs") => handle_job_status(stream, req, runtime),
         ("POST", "/api/jobs/cancel") => handle_job_cancel(stream, req, runtime),
         ("POST", "/api/entropy") => api_studio::handle_entropy(stream, req),
+        ("GET", "/api/release/status") => api_release::handle_status(stream, runtime),
+        ("POST", "/api/release/keygen") => api_release::handle_keygen(stream, req, runtime),
+        ("POST", "/api/release/export-phrase") => api_release::handle_export_phrase(stream, req, runtime),
+        ("POST", "/api/release/recover") => api_release::handle_recover(stream, req, runtime),
+        ("POST", "/api/release/sign") => api_release::handle_sign(stream, req, runtime),
+        ("POST", "/api/release/verify") => api_release::handle_verify(stream, req, runtime),
         ("POST", "/api/notary/seal") => api_studio::handle_notary_seal(stream, req, runtime),
         ("POST", "/api/notary/verify") => api_studio::handle_notary_verify(stream, req, runtime),
         ("GET", "/api/notary/list") => api_studio::handle_notary_list(stream, runtime),

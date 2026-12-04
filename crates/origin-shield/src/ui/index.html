@@ -231,6 +231,7 @@
 
       <div class="nav-group">Crypto studio</div>
       <button class="nav-btn" data-tab="studio" onclick="switchTab('studio')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Encrypt &amp; Sign</span></span></button>
+      <button class="nav-btn" data-tab="release" onclick="switchTab('release')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 1.5 14 4v4c0 3.5-2.5 5.7-6 6.5-3.5-.8-6-3-6-6.5V4l6-2.5Z"/><path d="m5.5 8 2 2 3.5-3.5"/></svg><span>Release Root</span></span></button>
       <button class="nav-btn" data-tab="scanner" onclick="switchTab('scanner')"><span class="nav-l"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg><span>Security Scanner</span></span></button>
                  <div class="sidebar-foot"><span>Origin Shield · Local only</span></div>
     </nav>
@@ -778,6 +779,34 @@
       </div>
 
       <!-- SECURITY SCANNER & ENTROPY -->
+      <div id="tab-release" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head"><h2>Release Root</h2><span class="sub">Standalone post-quantum release-signing root &mdash; independent of the vault, never derived from it.</span></div>
+          <div id="release-status-body" class="sub" style="margin-top:10px">Loading&hellip;</div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Ceremony</h2><span class="sub">Generate the release root once. The recovery phrase is shown exactly once &mdash; print or transcribe it before confirming.</span></div>
+          <div id="release-ceremony-body" style="margin-top:10px"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Sign a release manifest</h2><span class="sub">Signs canonical <code>origin-release-manifest-v1</code> bytes with the hybrid + zero-lattice archival legs. Requires an unlocked session.</span></div>
+          <div class="field" style="margin-top:10px"><label for="rel-sign-manifest">Manifest path</label><input id="rel-sign-manifest" placeholder="/path/to/release-manifest.json"></div>
+          <div class="field"><label for="rel-sign-pass">Release-root passphrase</label><input id="rel-sign-pass" type="password" autocomplete="off"></div>
+          <button class="primary" onclick="releaseSign()">Sign manifest</button>
+          <div id="rel-sign-out" class="sub" style="margin-top:8px"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Verify a release</h2><span class="sub">Offline verification against the local public bundle &mdash; proof, root pinning, canonical form, optional artifact digests.</span></div>
+          <div class="field" style="margin-top:10px"><label for="rel-verify-manifest">Manifest path</label><input id="rel-verify-manifest" placeholder="/path/to/release-manifest.json"></div>
+          <div class="field"><label for="rel-verify-files">Artifact directory (optional)</label><input id="rel-verify-files" placeholder="/path/to/artifacts"></div>
+          <button class="primary" onclick="releaseVerify()">Verify</button>
+          <div id="rel-verify-out" style="margin-top:8px"></div>
+        </div>
+      </div>
+
       <div id="tab-scanner" class="tab-panel hidden">
         <div class="page-head stagger-1">
           <div><h2>Security scanner</h2><p class="page-desc">Check projects for weak crypto, leaked keys, server TLS settings, and randomness quality</p></div>

@@ -2926,3 +2926,253 @@ fn background_scan_jobs_poll_and_cancel() {
 
     shield.shutdown();
 }
+
+// ── Release-root ceremony API ────────────────────────────────────────────
+
+/// End-to-end release-root flow over the loopback API: keygen emits the
+/// 24-symbol phrase once, overwrite is refused, export-phrase is passphrase
+/// gated, sign is presence-gated, verify validates proof + artifacts, and
+/// phrase recovery reproduces the identical root fingerprint.
+#[test]
+fn release_root_api_ceremony_roundtrip() {
+    let tmp = TempHome::new();
+    let shield = spawn_shield_with(
+        ShieldConfig {
+            home: tmp.path.clone(),
+            port: 0,
+            human_identity: None,
+        },
+        origin_shield::ShieldHardening {
+            enforce_presence: true,
+        },
+    )
+    .unwrap();
+    let h = [("X-Origin-Shield-Token", shield.token.as_str())];
+
+    // Vault setup mints presence (the release root itself never touches the vault).
+    let (st, body) = http_req(
+        shield.addr,
+        "POST",
+        "/api/setup",
+        &h,
+        Some(r#"{"passphrase":"presence-test-passphrase","tier":"nano","start_daemon":false}"#),
+    );
+    assert_eq!(st, 200, "{body}");
+    let presence_id = serde_json::from_str::<Value>(&body).unwrap()["presence_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hp = [
+        ("X-Origin-Shield-Token", shield.token.as_str()),
+        ("X-Origin-Shield-Presence", presence_id.as_str()),
+    ];
+
+    // Status before birth.
+    let (st, body) = http_req(shield.addr, "GET", "/api/release/status", &h, None);
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["initialized"], false);
+
+    // Keygen: 24 symbols, fingerprint, blob 0600, pubkey written.
+    let (st, body) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/keygen",
+        &h,
+        Some(r#"{"passphrase":"release-test-passphrase","tier":"nano"}"#),
+    );
+    assert_eq!(st, 200, "{body}");
+    let kg: Value = serde_json::from_str(&body).unwrap();
+    let phrase: Vec<String> = kg["phrase"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(phrase.len(), 24, "phrase must be 24 symbols");
+    let fp = kg["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(fp.len(), 64);
+    let blob = tmp.path.join("release/root.blob");
+    let pubkey = tmp.path.join("release/root.pubkey.json");
+    assert!(blob.is_file() && pubkey.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&blob).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // Second keygen refuses to overwrite.
+    let (st, _) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/keygen",
+        &h,
+        Some(r#"{"passphrase":"release-test-passphrase","tier":"nano"}"#),
+    );
+    assert_eq!(st, 409, "overwrite must be refused");
+
+    // Status after birth reports the fingerprint.
+    let (st, body) = http_req(shield.addr, "GET", "/api/release/status", &h, None);
+    assert_eq!(st, 200);
+    let stj: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(stj["initialized"], true);
+    assert_eq!(stj["fingerprint"].as_str().unwrap(), fp);
+
+    // export-phrase: wrong passphrase fails; right passphrase reproduces the phrase.
+    let (st, _) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/export-phrase",
+        &h,
+        Some(r#"{"passphrase":"wrong-passphrase"}"#),
+    );
+    assert_eq!(st, 400);
+    let (st, body) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/export-phrase",
+        &h,
+        Some(r#"{"passphrase":"release-test-passphrase"}"#),
+    );
+    assert_eq!(st, 200, "{body}");
+    let ep: Value = serde_json::from_str(&body).unwrap();
+    let phrase2: Vec<String> = ep["phrase"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(phrase, phrase2, "exported phrase must match the ceremony phrase");
+
+    // Build a canonical manifest with the CLI-free core helpers via files:
+    // simplest honest fixture — reuse origin-notary-core through the sign/verify
+    // roundtrip itself by writing a manifest produced by the notary test pipeline.
+    // Here: construct one with the core crate directly.
+    let art_dir = tmp.path.join("artifacts");
+    fs::create_dir_all(&art_dir).unwrap();
+    fs::write(art_dir.join("release.bin"), b"release-artifact-bytes").unwrap();
+    let (size, sha3, blake3) =
+        origin_notary_core::dual_digest_file(&art_dir.join("release.bin")).unwrap();
+    let artifact = origin_notary_core::ReleaseArtifact {
+        name: "release.bin".to_string(),
+        size,
+        sha3,
+        blake3,
+    };
+    let manifest = origin_notary_core::build_release_manifest(
+        "origin-crypto-sdk",
+        "0.13.0",
+        "v0.13.0",
+        "2026-12-04T00:00:00Z",
+        &fp,
+        vec![artifact],
+    )
+    .unwrap();
+    let manifest_json = origin_notary_core::release_manifest_to_json(&manifest).unwrap();
+    let manifest_path = tmp.path.join("release-manifest.json");
+    fs::write(&manifest_path, &manifest_json).unwrap();
+
+    // sign: token-only is presence-refused; with presence it writes the .osig.
+    let (st, body) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/sign",
+        &h,
+        Some(&format!(
+            r#"{{"passphrase":"release-test-passphrase","manifest_path":"{}"}}"#,
+            manifest_path.display()
+        )),
+    );
+    assert_eq!(st, 403, "token-only sign must be presence-refused: {body}");
+    let (st, body) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/sign",
+        &hp,
+        Some(&format!(
+            r#"{{"passphrase":"release-test-passphrase","manifest_path":"{}"}}"#,
+            manifest_path.display()
+        )),
+    );
+    assert_eq!(st, 200, "{body}");
+    let proof_path = tmp.path.join("release-manifest.osig");
+    assert!(proof_path.is_file(), "proof must be written beside the manifest");
+
+    // verify: green, correct legs, fingerprint, artifact match.
+    let (st, body) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/verify",
+        &h,
+        Some(&format!(
+            r#"{{"manifest_path":"{}","files_dir":"{}"}}"#,
+            manifest_path.display(),
+            art_dir.display()
+        )),
+    );
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], true, "{body}");
+    assert_eq!(v["root_key_fingerprint"].as_str().unwrap(), fp);
+    assert_eq!(v["artifact_count"], 1);
+    let legs: Vec<&str> = v["legs"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(legs.iter().any(|l| l.contains("Ed448")), "zero-lattice leg present: {legs:?}");
+
+    // Drift: tampered artifact flips the verdict.
+    fs::write(art_dir.join("release.bin"), b"tampered").unwrap();
+    let (st, body) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/verify",
+        &h,
+        Some(&format!(
+            r#"{{"manifest_path":"{}","files_dir":"{}"}}"#,
+            manifest_path.display(),
+            art_dir.display()
+        )),
+    );
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], false, "drift must flip the verdict");
+    assert_eq!(v["drifted"], 1);
+    fs::write(art_dir.join("release.bin"), b"release-artifact-bytes").unwrap();
+
+    // Tampered proof fails closed.
+    let good = fs::read_to_string(&proof_path).unwrap();
+    fs::write(&proof_path, good.replacen('A', "B", 1)).unwrap();
+    let (st, _) = http_req(
+        shield.addr,
+        "POST",
+        "/api/release/verify",
+        &h,
+        Some(&format!(r#"{{"manifest_path":"{}"}}"#, manifest_path.display())),
+    );
+    assert_eq!(st, 400, "tampered proof must fail closed");
+    fs::write(&proof_path, good).unwrap();
+
+    shield.shutdown();
+
+    // Recovery on a fresh home reproduces the identical fingerprint.
+    let tmp2 = TempHome::new();
+    let shield2 = spawn_shield(ShieldConfig {
+        home: tmp2.path.clone(),
+        port: 0,
+        human_identity: None,
+    })
+    .unwrap();
+    let h2 = [("X-Origin-Shield-Token", shield2.token.as_str())];
+    let joined = phrase.join(" ");
+    let (st, body) = http_req(
+        shield2.addr,
+        "POST",
+        "/api/release/recover",
+        &h2,
+        Some(&format!(
+            r#"{{"phrase":"{}","passphrase":"recovered-passphrase","tier":"nano"}}"#,
+            joined
+        )),
+    );
+    assert_eq!(st, 200, "{body}");
+    let r: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(r["fingerprint"].as_str().unwrap(), fp, "recovered root must be the same key");
+    shield2.shutdown();
+}
