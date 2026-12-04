@@ -111,12 +111,12 @@ impl PublicIdentityBundle {
         self.0.recipient_key(suite).map_err(CliError::err)
     }
 
-    pub fn sealed_sender_keys(
+    pub fn sealed_sender_keys_for_suites(
         &self,
-        prefer_compact: bool,
+        signature_suites: &[u16],
     ) -> Result<origin_envelope::SealedSenderKeys, CliError> {
         self.0
-            .sealed_sender_keys(prefer_compact)
+            .sealed_sender_keys_for_suites(signature_suites)
             .map_err(CliError::err)
     }
 }
@@ -284,6 +284,13 @@ pub fn archival_signer<'a>(
     disabled: bool,
 ) -> Option<ArchivalSignerKey<'a>> {
     origin_app::bundle::archival_signer(keys, compact, disabled)
+}
+
+pub fn zero_lattice_archival_signer<'a>(
+    keys: &'a origin_identity::DerivedSigningKeys,
+    disabled: bool,
+) -> Option<ArchivalSignerKey<'a>> {
+    origin_app::bundle::zero_lattice_archival_signer(keys, disabled)
 }
 
 pub fn persist_home_vault(

@@ -86,6 +86,9 @@ enum Cmd {
         /// Use compact SLH-DSA-128s instead of 128f when signing.
         #[arg(long, conflicts_with = "no_slh")]
         compact_slh: bool,
+        /// Use the Ed448+SLH-DSA-128s zero-lattice archival leg when signing.
+        #[arg(long, requires = "sign", conflicts_with_all = ["compact_slh", "no_slh"])]
+        zero_lattice: bool,
         /// Sign with Ed25519+Falcon-1024 only (omit SLH-DSA leg).
         #[arg(long)]
         no_slh: bool,
@@ -130,6 +133,9 @@ enum Cmd {
         /// Use compact SLH-DSA-128s (7.86 KB) instead of fast 128f (17.1 KB).
         #[arg(long)]
         compact: bool,
+        /// Use the Ed448+SLH-DSA-128s zero-lattice archival leg (7.97 KB).
+        #[arg(long, conflicts_with_all = ["compact", "hybrid_only"])]
+        zero_lattice: bool,
         /// Context string bound into every signature leg.
         #[arg(short, long, default_value = "")]
         context: String,
@@ -921,6 +927,7 @@ fn main() {
             psk_file,
             sign,
             compact_slh,
+            zero_lattice,
             no_slh,
             context,
             armor,
@@ -933,6 +940,7 @@ fn main() {
             psk_file.as_deref(),
             sign,
             compact_slh,
+            zero_lattice,
             no_slh,
             &context,
             armor,
@@ -958,6 +966,7 @@ fn main() {
             input,
             hybrid_only,
             compact,
+            zero_lattice,
             context,
             no_armor,
             out,
@@ -966,6 +975,7 @@ fn main() {
             &input,
             hybrid_only,
             compact,
+            zero_lattice,
             &context,
             no_armor,
             out.as_deref(),

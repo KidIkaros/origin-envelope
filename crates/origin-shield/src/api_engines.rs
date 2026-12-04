@@ -17,8 +17,8 @@ use origin_app::ocra::{
     OcraSuite,
 };
 use origin_envelope::{
-    sign_detached_archival, verify_detached_with_archival, ArchivalSignerKey, SigningIdentity,
-    TrustPolicy as EnvelopePolicy,
+    inspect, sign_detached_archival, verify_detached_with_archival, ArchivalSignerKey,
+    SigningIdentity, TrustPolicy as EnvelopePolicy,
 };
 use origin_guard::now_unix_secs;
 use origin_identity::SubkeyDomain;
@@ -28,7 +28,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::{
-    http_reason, resolve_sender_keys, with_human_id, write_human_disabled, write_json_resp,
+    http_reason, resolve_sender_keys_for_suites, with_human_id, write_human_disabled, write_json_resp,
     ParsedHttpReq, ShieldRuntime,
 };
 
@@ -714,7 +714,10 @@ pub(crate) fn handle_ocra_verify(
             .unwrap_or("self");
         let guard = runtime.human_id.read().ok();
         let id_ref = guard.as_ref().and_then(|g| g.as_ref());
-        match resolve_sender_keys(&runtime.home, id_ref, signer_target, false) {
+        let proof_suites = inspect(proof_armored.as_bytes())
+            .map(|info| info.signature_suites)
+            .unwrap_or_default();
+        match resolve_sender_keys_for_suites(&runtime.home, id_ref, signer_target, &proof_suites) {
             Ok(pks) => match verify_detached_with_archival(
                 &mut Cursor::new(transcript.as_bytes()),
                 proof_armored.as_bytes(),

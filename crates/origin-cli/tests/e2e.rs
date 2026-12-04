@@ -119,6 +119,7 @@ fn init_decoy_and_pubkey() {
     );
     let primary_json = fs::read_to_string(&pub_out).unwrap();
     assert!(primary_json.contains("origin-pubkey-v1"));
+    assert!(primary_json.contains("ed448_pk_hex"));
 
     let decoy_pub = tmp.path().join("decoy-pub.json");
     let decoy = run_origin(
@@ -493,6 +494,72 @@ fn sign_inspect_verify_and_tamper() {
         ],
     );
     assert!(!verify_bad.status.success(), "tampered payload must fail verification");
+}
+
+#[test]
+#[ignore = "debug-profile SLH-DSA-128s signing is minute-scale; run explicitly or in release"]
+fn zero_lattice_sign_inspect_verify_roundtrip() {
+    let tmp = TempDir::new("zero-lattice-sign");
+    let home = tmp.path().join("signer");
+    assert!(run_origin(Some(&home), Some("zero-pass"), None, &["init", "--tier", "nano"])
+        .status
+        .success());
+
+    let artifact = tmp.path().join("artifact.bin");
+    fs::write(&artifact, b"zero-lattice signed payload").unwrap();
+    let sig_path = tmp.path().join("artifact.bin.osig");
+    let sign_res = run_origin(
+        Some(&home),
+        Some("zero-pass"),
+        None,
+        &[
+            "sign",
+            artifact.to_str().unwrap(),
+            "--zero-lattice",
+            "--context",
+            "zero-lattice-e2e",
+            "--out",
+            sig_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        sign_res.status.success(),
+        "zero-lattice sign failed: {}",
+        stderr_str(&sign_res)
+    );
+
+    let insp = run_origin(
+        None,
+        None,
+        None,
+        &["inspect", sig_path.to_str().unwrap(), "--policy", "archival"],
+    );
+    assert!(insp.status.success(), "inspect failed: {}", stderr_str(&insp));
+    assert!(stdout_str(&insp).contains("0x0507"));
+
+    let verify = run_origin(
+        None,
+        None,
+        None,
+        &[
+            "verify",
+            artifact.to_str().unwrap(),
+            "--sig",
+            sig_path.to_str().unwrap(),
+            "--from",
+            home.join("public.json").to_str().unwrap(),
+            "--context",
+            "zero-lattice-e2e",
+            "--policy",
+            "archival",
+        ],
+    );
+    assert!(
+        verify.status.success(),
+        "zero-lattice verify failed: {}",
+        stderr_str(&verify)
+    );
+    assert!(stdout_str(&verify).contains("Ed448+SLH-DSA-SHAKE-128s"));
 }
 
 #[test]

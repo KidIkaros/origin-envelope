@@ -1541,13 +1541,13 @@ pub(crate) fn resolve_recipient_or_contact(
     resolve_bundle_target(home, Some(id), target)?.recipient_key(suite)
 }
 
-pub(crate) fn resolve_sender_keys(
+pub(crate) fn resolve_sender_keys_for_suites(
     home: &Path,
     id: Option<&UnlockedIdentity>,
     target: &str,
-    prefer_compact: bool,
+    signature_suites: &[u16],
 ) -> Result<SealedSenderKeys, String> {
-    resolve_bundle_target(home, id, target)?.sealed_sender_keys(prefer_compact)
+    resolve_bundle_target(home, id, target)?.sealed_sender_keys_for_suites(signature_suites)
 }
 
 pub(crate) fn write_atomic_0600(path: &Path, data: &[u8]) -> Result<(), String> {

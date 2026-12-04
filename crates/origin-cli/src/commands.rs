@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use origin_crypto_sdk::blob::detect_blob_version;
 use origin_crypto_sdk::entropy::{self, structural};
 use origin_envelope::{
-    inspect, open, seal, sign_detached_archival, verify_detached_with_archival, EnvelopeKind,
-    SealOptions, TrustPolicy as EnvelopePolicy, SUITE_SLH_DSA_128S,
+    inspect, open, seal, sign_detached_archival, sign_detached_archival_hedged,
+    verify_detached_with_archival, EnvelopeKind, SealOptions, TrustPolicy as EnvelopePolicy,
 };
 use origin_identity::{RecoveryShard, SubkeyDomain, UnlockedIdentity, VaultBundle};
 use origin_identity_fs::default_home_dir;
@@ -27,7 +27,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::bundle::{
     archival_signer, derive_notary_identity, home_bundle_path, home_pubkey_path, parse_kdf_tier,
     persist_home_vault, read_psk_file, resolve_passphrase, select_recipient_secret,
-    unlock_home_identity, write_file_atomic, CliError, PublicIdentityBundle,
+    unlock_home_identity, write_file_atomic, zero_lattice_archival_signer, CliError,
+    PublicIdentityBundle,
 };
 
 const MAX_STDIO_INPUT_BYTES: usize = 128 * 1024 * 1024;
@@ -184,6 +185,7 @@ pub fn cmd_seal(
     psk_file: Option<&Path>,
     sign: bool,
     compact_slh: bool,
+    zero_lattice: bool,
     no_slh: bool,
     context: &str,
     armor: bool,
@@ -213,9 +215,14 @@ pub fn cmd_seal(
     } else {
         None
     };
-    let sender_ref = signer_state
-        .as_ref()
-        .map(|(sid, keys)| (sid, archival_signer(keys, compact_slh, no_slh)));
+    let sender_ref = signer_state.as_ref().map(|(sid, keys)| {
+        let archival = if zero_lattice {
+            zero_lattice_archival_signer(keys, no_slh)
+        } else {
+            archival_signer(keys, compact_slh, no_slh)
+        };
+        (sid, archival)
+    });
 
     let pt = Zeroizing::new(read_input_bytes(input)?);
     let mut rng_seed = [0u8; 32];
@@ -305,8 +312,7 @@ pub fn cmd_open(
     let expected_sender = match from {
         Some(p) => {
             let bundle = crate::pass_cmd::resolve_bundle_path_or_contact(p, passphrase_file)?;
-            let prefer_compact = info.signature_suites.contains(&SUITE_SLH_DSA_128S);
-            Some(bundle.sealed_sender_keys(prefer_compact)?)
+            Some(bundle.sealed_sender_keys_for_suites(&info.signature_suites)?)
         }
         None => None,
     };
@@ -358,6 +364,7 @@ pub fn cmd_sign(
     input: &Path,
     hybrid_only: bool,
     compact: bool,
+    zero_lattice: bool,
     context: &str,
     no_armor: bool,
     out: Option<&Path>,
@@ -366,15 +373,29 @@ pub fn cmd_sign(
     let payload = read_input_bytes(input)?;
     let id = unlock_home_identity(passphrase_file)?;
     let (signing_id, keys) = derive_notary_identity(&id)?;
-    let arch = archival_signer(&keys, compact, hybrid_only);
-
-    let proof = sign_detached_archival(
-        &mut io::Cursor::new(&payload),
-        &signing_id,
-        arch,
-        context.as_bytes(),
-        !no_armor,
-    )?;
+    let proof = if zero_lattice {
+        let mut rng_seed = [0u8; 32];
+        origin_crypto_sdk::fill_random(&mut rng_seed)
+            .map_err(|e| CliError::err(format!("OS CSPRNG failed: {e}")))?;
+        let mut rng = rand::rngs::StdRng::from_seed(rng_seed);
+        rng_seed.zeroize();
+        sign_detached_archival_hedged(
+            &mut io::Cursor::new(&payload),
+            &signing_id,
+            zero_lattice_archival_signer(&keys, false),
+            context.as_bytes(),
+            !no_armor,
+            &mut rng,
+        )?
+    } else {
+        sign_detached_archival(
+            &mut io::Cursor::new(&payload),
+            &signing_id,
+            archival_signer(&keys, compact, hybrid_only),
+            context.as_bytes(),
+            !no_armor,
+        )?
+    };
 
     let write_stdout = out.is_some_and(|p| p == Path::new("-"))
         || (out.is_none() && input == Path::new("-"));
@@ -421,8 +442,7 @@ pub fn cmd_verify(
     };
 
     let bundle = crate::pass_cmd::resolve_bundle_path_or_contact(from, passphrase_file)?;
-    let prefer_compact = info.signature_suites.contains(&SUITE_SLH_DSA_128S);
-    let pks = bundle.sealed_sender_keys(prefer_compact)?;
+    let pks = bundle.sealed_sender_keys_for_suites(&info.signature_suites)?;
 
     let md = verify_detached_with_archival(
         &mut io::Cursor::new(&payload),

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use origin_envelope::{inspect, SUITE_SLH_DSA_128S};
+use origin_envelope::inspect;
 use origin_guard::audit::{verify_audit_report, AuditChain, SignedAuditReport};
 use origin_guard::daemon::{DaemonClient, ProxyRouteMeta};
 use origin_guard::grant::{
@@ -955,8 +955,7 @@ pub fn cmd_guard_verify_grant(grant_path: &Path, from_path: &Path) -> Result<(),
 
     let bundle = PublicIdentityBundle::load(from_path)?;
     let info = inspect(grant.proof_armored.as_bytes())?;
-    let prefer_compact = info.signature_suites.contains(&SUITE_SLH_DSA_128S);
-    let keys = bundle.sealed_sender_keys(prefer_compact)?;
+    let keys = bundle.sealed_sender_keys_for_suites(&info.signature_suites)?;
 
     let verified = verify_grant_offline(&grant, &keys, now_unix_secs())?;
     let legs: Vec<&'static str> = verified.envelope.legs.iter().map(|l| l.name()).collect();
@@ -977,8 +976,7 @@ pub fn cmd_guard_verify_audit(audit_path: &Path, from_path: &Path) -> Result<(),
 
     let bundle = PublicIdentityBundle::load(from_path)?;
     let info = inspect(report.proof_armored.as_bytes())?;
-    let prefer_compact = info.signature_suites.contains(&SUITE_SLH_DSA_128S);
-    let keys = bundle.sealed_sender_keys(prefer_compact)?;
+    let keys = bundle.sealed_sender_keys_for_suites(&info.signature_suites)?;
 
     let verified = verify_audit_report(&report, &keys)?;
     let legs: Vec<&'static str> = verified.envelope.legs.iter().map(|l| l.name()).collect();

@@ -15,7 +15,7 @@ use origin_crypto_sdk::blob::detect_blob_version;
 use origin_crypto_sdk::entropy::{self, structural};
 use origin_envelope::{
     inspect, open, seal, sign_detached_archival, verify_detached_with_archival, ArchivalSignerKey,
-    EnvelopeKind, SealOptions, SigningIdentity, TrustPolicy as EnvelopePolicy, SUITE_SLH_DSA_128S,
+    EnvelopeKind, SealOptions, SigningIdentity, TrustPolicy as EnvelopePolicy,
 };
 use origin_guard::hygiene;
 use origin_guard::now_unix_secs;
@@ -32,8 +32,9 @@ use serde_json::{json, Value};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    http_reason, resolve_recipient_or_contact, resolve_sender_keys, select_recipient_secret,
-    write_atomic_0600, write_human_disabled, write_json_resp, ParsedHttpReq, ShieldRuntime,
+    http_reason, resolve_recipient_or_contact, resolve_sender_keys_for_suites,
+    select_recipient_secret, write_atomic_0600, write_human_disabled, write_json_resp,
+    ParsedHttpReq, ShieldRuntime,
 };
 
 #[derive(Deserialize)]
@@ -284,10 +285,14 @@ pub(crate) fn handle_crypto_open(
         };
         policy.evaluate(&pre, 0).map_err(|v| (400, format!("policy refused: {v}")))?;
 
-        let prefer_compact = info.signature_suites.contains(&SUITE_SLH_DSA_128S);
-        let expected_sender = match payload.sender.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let sender_target = payload
+            .sender
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_sender = match sender_target {
             Some(s) => Some(
-                resolve_sender_keys(&runtime.home, Some(id), s, prefer_compact)
+                resolve_sender_keys_for_suites(&runtime.home, Some(id), s, &info.signature_suites)
                     .map_err(|e| (400, e))?,
             ),
             None => None,
@@ -445,7 +450,6 @@ pub(crate) fn handle_crypto_verify(
         return;
     }
 
-    let prefer_compact = info.signature_suites.contains(&SUITE_SLH_DSA_128S);
     let signer_target = payload.signer.as_deref().unwrap_or("self");
     let ctx = payload
         .context
@@ -456,7 +460,7 @@ pub(crate) fn handle_crypto_verify(
     let pks_res = {
         let guard = runtime.human_id.read().ok();
         let id_ref = guard.as_ref().and_then(|g| g.as_ref());
-        resolve_sender_keys(&runtime.home, id_ref, signer_target, prefer_compact)
+        resolve_sender_keys_for_suites(&runtime.home, id_ref, signer_target, &info.signature_suites)
     };
     let pks = match pks_res {
         Ok(p) => p,

@@ -291,7 +291,10 @@ fn read_blob_slice(bytes: &[u8], cur: &mut usize) -> Result<EncryptedVaultBlob, 
 
 // ── Derived Domain Key Sets ──────────────────────────────────────────────
 
-/// Full 3-family signing key material derived for one `SubkeyDomain`.
+/// Full signing key material derived for one `SubkeyDomain`.
+///
+/// `hybrid` carries the operational Ed25519+Falcon-1024 keys plus the
+/// zero-lattice Ed448 key; the SLH fields carry the archival hash-based keys.
 pub struct DerivedSigningKeys {
     pub domain_label: String,
     pub hybrid: HybridSigningKeyBundle,
@@ -514,8 +517,8 @@ impl UnlockedIdentity {
         Ok(out)
     }
 
-    /// Derive 3-family signing keys (`Ed25519 + Falcon-1024`, `SLH-DSA-128f`,
-    /// and compact `SLH-DSA-128s`) for `domain`.
+    /// Derive signing keys (`Ed25519 + Falcon-1024` plus zero-lattice Ed448
+    /// in the hybrid bundle, `SLH-DSA-128f`, and compact `SLH-DSA-128s`) for `domain`.
     pub fn derive_signing_keys(
         &self,
         domain: SubkeyDomain,

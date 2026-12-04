@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use base64::Engine as _;
 use origin_app::bundle::PublicIdentityBundle as AppPublicBundle;
-use origin_envelope::{SUITE_SLH_DSA_128S, inspect};
+use origin_envelope::inspect;
 use origin_memory::{EvidenceKind, TrustLevel};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -1100,7 +1100,7 @@ fn verify_artifact_via_bundle(
             let info = inspect(grant.proof_armored.as_bytes())
                 .map_err(|e| GuardError::Signature(e.to_string()))?;
             let keys = bundle
-                .sealed_sender_keys(info.signature_suites.contains(&SUITE_SLH_DSA_128S))
+                .sealed_sender_keys_for_suites(&info.signature_suites)
                 .map_err(GuardError::InvalidInput)?;
             let v = verify_grant_offline(&grant, &keys, now_unix_secs())?;
             Ok(json!({
@@ -1118,7 +1118,7 @@ fn verify_artifact_via_bundle(
             let info = inspect(report.proof_armored.as_bytes())
                 .map_err(|e| GuardError::Signature(e.to_string()))?;
             let keys = bundle
-                .sealed_sender_keys(info.signature_suites.contains(&SUITE_SLH_DSA_128S))
+                .sealed_sender_keys_for_suites(&info.signature_suites)
                 .map_err(GuardError::InvalidInput)?;
             let v = verify_audit_report(&report, &keys)?;
             Ok(json!({
