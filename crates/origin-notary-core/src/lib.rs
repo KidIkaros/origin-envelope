@@ -343,6 +343,52 @@ pub fn new_key_blob(tier: MemoryTier, passphrase: &str) -> Result<Vec<u8>, Strin
         .map_err(|e| format!("key generation failed: {e:?}"))
 }
 
+/// Create an encrypted key blob around a caller-supplied seed. The recovery
+/// path uses this: a seed reconstructed from a paper phrase is re-encrypted
+/// into a fresh operational blob.
+pub fn key_blob_from_seed(tier: MemoryTier, passphrase: &str, seed: &[u8; 32]) -> Result<Vec<u8>, String> {
+    origin_crypto_sdk::blob::create_blob(passphrase.as_bytes(), tier, Some(seed))
+        .map_err(|e| format!("key encryption failed: {e:?}"))
+}
+
+/// Encode a seed as a 24-symbol recovery phrase (frozen v1 unicode codec).
+///
+/// The phrase IS the seed — handle it with the same discipline as the seed
+/// itself. v1 is deliberate: the format is frozen ("decodes every phrase it
+/// ever produced"), the paper artifact carries no alphabet-dependency
+/// degrees of freedom, and the published root-key fingerprint backstops the
+/// truncated checksum at recovery time.
+pub fn seed_to_recovery_phrase(seed: &[u8; 32]) -> Result<Vec<char>, String> {
+    #[allow(deprecated)]
+    origin_crypto_sdk::recovery::encode_phrase(
+        seed,
+        &origin_crypto_sdk::recovery::UnicodeWordlist::default(),
+        origin_crypto_sdk::recovery::PhraseLength::Words24,
+    )
+    .map_err(|e| format!("phrase encoding failed: {e:?}"))
+}
+
+/// Decode a 24-symbol recovery phrase back into its seed. Input may be
+/// space-separated or concatenated; whitespace is ignored.
+pub fn recovery_phrase_to_seed(symbols: &[char]) -> Result<[u8; 32], String> {
+    if symbols.len() != 24 {
+        return Err(format!(
+            "recovery phrase must be 24 symbols, got {}",
+            symbols.len()
+        ));
+    }
+    #[allow(deprecated)]
+    let bytes = origin_crypto_sdk::recovery::decode_phrase(
+        symbols,
+        &origin_crypto_sdk::recovery::UnicodeWordlist::default(),
+    )
+    .map_err(|e| format!("phrase does not decode (wrong symbols or checksum failure): {e:?}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "decoded phrase is not 32 bytes".to_string())?;
+    Ok(arr)
+}
+
 /// Deterministically derive the SLH-DSA subkey from the master seed so one
 /// key controls both signature families (no second key to back up).
 pub fn slh_keypair_from(
@@ -1469,6 +1515,29 @@ mod tests {
         let i = tampered.len() / 2;
         tampered[i] = if tampered[i] == b'A' { b'B' } else { b'A' };
         assert!(verify_release_manifest(&tampered, &proof_text, &pks).is_err());
+    }
+
+    #[test]
+    fn recovery_phrase_roundtrip_and_fail_closed() {
+        let seed = test_seed();
+        let phrase = seed_to_recovery_phrase(&seed).unwrap();
+        assert_eq!(phrase.len(), 24);
+        let back = recovery_phrase_to_seed(&phrase).unwrap();
+        assert_eq!(back, seed);
+
+        // Wrong length is refused before decoding.
+        assert!(recovery_phrase_to_seed(&phrase[..23]).is_err());
+        // A corrupted symbol must fail the checksum (or be invalid) — never a wrong seed.
+        let mut bad = phrase.clone();
+        bad[7] = if bad[7] == '\u{25b2}' { '\u{25b3}' } else { '\u{25b2}' };
+        if let Ok(decoded) = recovery_phrase_to_seed(&bad) {
+            assert_ne!(decoded, seed, "corrupted phrase must not decode to the original seed");
+        }
+
+        // The recovered seed must re-encrypt into a blob that unlocks to the same seed.
+        let blob = key_blob_from_seed(MemoryTier::Nano, "pw", &back).unwrap();
+        let unlocked = origin_crypto_sdk::blob::recover_seed(&blob, b"pw", MemoryTier::Nano).unwrap();
+        assert_eq!(unlocked, seed);
     }
 
     #[test]

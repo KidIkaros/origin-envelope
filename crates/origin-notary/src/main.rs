@@ -8,7 +8,7 @@
 //! the subcommands below it are the primitives for unusual workflows.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -69,6 +69,48 @@ enum Cmd {
         /// Read the passphrase from this file instead of a hidden prompt.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
+        /// Do not emit a recovery phrase. The seed becomes unrecoverable if
+        /// both blob and passphrase are lost — choose consciously.
+        #[arg(long)]
+        no_phrase: bool,
+        /// Write the recovery phrase to this file (0600, create-new) instead
+        /// of the interactive ceremony display. For rehearsal/automation.
+        #[arg(long)]
+        phrase_file: Option<PathBuf>,
+    },
+    /// Rebuild an encrypted key blob from a 24-symbol recovery phrase.
+    /// This is the disaster-recovery path — run it on a machine you trust,
+    /// then compare the printed fingerprint against the published root key
+    /// fingerprint before trusting the recovery.
+    RecoverKey {
+        /// Where to write the re-encrypted key blob.
+        #[arg(short, long, default_value = "key.blob")]
+        out: PathBuf,
+        /// Argon2id memory tier: nano (8 MiB) | standard (64 MiB) | sovereign (256 MiB).
+        #[arg(short, long, default_value = "standard")]
+        tier: String,
+        /// Read the NEW passphrase from this file instead of a hidden prompt.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Read the recovery phrase from this file instead of interactive
+        /// entry. For rehearsal/automation.
+        #[arg(long)]
+        phrase_file: Option<PathBuf>,
+    },
+    /// Display (or export) the recovery phrase for an existing key blob.
+    /// The phrase is derivable whenever you hold blob + passphrase — nothing
+    /// is lost if you skipped it at keygen time.
+    ExportPhrase {
+        #[arg(short, long)]
+        key: PathBuf,
+        /// Read the key passphrase from this file instead of a hidden prompt
+        /// or the ORIGIN_NOTARY_PASSPHRASE environment variable.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Write the phrase to this file (0600, create-new) instead of the
+        /// interactive ceremony display.
+        #[arg(long)]
+        phrase_file: Option<PathBuf>,
     },
     /// Digest files/directories into a manifest (never modifies originals).
     Record {
@@ -267,8 +309,14 @@ fn run(cmd: Cmd) -> Result<(), String> {
             &out,
             &receipts,
         ),
-        Cmd::Keygen { out, tier, passphrase_file } => {
-            cmd_keygen(&out, &tier, passphrase_file.as_deref())
+        Cmd::Keygen { out, tier, passphrase_file, no_phrase, phrase_file } => {
+            cmd_keygen(&out, &tier, passphrase_file.as_deref(), no_phrase, phrase_file)
+        }
+        Cmd::RecoverKey { out, tier, passphrase_file, phrase_file } => {
+            cmd_recover_key(&out, &tier, passphrase_file.as_deref(), phrase_file)
+        }
+        Cmd::ExportPhrase { key, passphrase_file, phrase_file } => {
+            cmd_export_phrase(&key, passphrase_file.as_deref(), phrase_file)
         }
         Cmd::Record { paths, out } => cmd_record(&paths, &out),
         Cmd::Seal { manifest, key, passphrase_file, context, archival, out } => {
@@ -356,28 +404,178 @@ fn write_new_secret_file(path: &Path, data: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-fn cmd_keygen(out: &Path, tier: &str, passphrase_file: Option<&Path>) -> Result<(), String> {
+// ── Recovery-phrase ceremony ─────────────────────────────────────────────
+
+/// RAII guard for the terminal alternate screen (the vim/less mechanism):
+/// content shown inside never enters scrollback and is erased on exit.
+/// If the process is killed with the guard live the terminal may need
+/// `reset` — degraded but harmless.
+struct AltScreen;
+
+impl AltScreen {
+    fn enter() -> Self {
+        print!("\x1b[?1049h");
+        let _ = std::io::stdout().flush();
+        AltScreen
+    }
+}
+
+impl Drop for AltScreen {
+    fn drop(&mut self) {
+        print!("\x1b[?1049l");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+fn read_line() -> Result<String, String> {
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_line(&mut buf)
+        .map_err(|e| format!("cannot read input: {e}"))?;
+    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
+}
+
+fn print_phrase_grid(symbols: &[char]) {
+    for (row, chunk) in symbols.chunks(4).enumerate() {
+        let mut line = String::from("  ");
+        for (i, c) in chunk.iter().enumerate() {
+            line.push_str(&format!("{:>2}.{}   ", row * 4 + i + 1, c));
+        }
+        println!("{line}");
+    }
+}
+
+/// Interactive transcription ceremony: display once in the alternate screen,
+/// then force positional re-entry so a transcription error is caught NOW,
+/// not at disaster time years later.
+fn ceremony_display_phrase(symbols: &[char]) -> Result<(), String> {
+    let _alt = AltScreen::enter();
+    println!("================ RECOVERY PHRASE — THIS IS THE KEY ITSELF ================");
+    println!();
+    print_phrase_grid(symbols);
+    println!();
+    println!("Whoever holds these 24 symbols holds this key, in full, forever.");
+    println!();
+    println!("  COPY:  print this screen, or write the symbols by hand, numbers");
+    println!("         included, in order. Geometric symbols are hand-copyable;");
+    println!("         printing is the reliable method for most people.");
+    println!("  STORE: paper where only you control it. No photographs, no cloud,");
+    println!("         no digital copies — the encrypted blob is the digital copy.");
+    println!("  NOTE:  nothing is stored. This screen is your only sighting, and it");
+    println!("         never enters terminal scrollback.");
+    println!();
+    println!("Press Enter when your copy is ready for confirmation…");
+    read_line()?;
+
+    use rand::seq::SliceRandom;
+    let mut rng = rand::thread_rng();
+    let mut positions: Vec<usize> = (0..symbols.len()).collect();
+    positions.shuffle(&mut rng);
+    positions.truncate(3);
+    positions.sort_unstable();
+
+    for attempt in 1..=3u32 {
+        let mut all_ok = true;
+        for &pos in &positions {
+            print!("symbol {} of {}: ", pos + 1, symbols.len());
+            let _ = std::io::stdout().flush();
+            let answer = read_line()?;
+            let mut chars = answer.chars().filter(|c| !c.is_whitespace());
+            if chars.next() == Some(symbols[pos]) && chars.next().is_none() {
+                println!("  correct");
+            } else {
+                println!("  does not match");
+                all_ok = false;
+            }
+        }
+        if all_ok {
+            println!();
+            println!("Recovery phrase confirmed. Compare your paper once more, then press Enter —");
+            println!("this screen will be erased.");
+            read_line()?;
+            return Ok(());
+        }
+        if attempt < 3 {
+            println!();
+            println!("Check the copy against the original, carefully:");
+            println!();
+            print_phrase_grid(symbols);
+            println!();
+            println!("Press Enter to retry confirmation (attempt {attempt} of 3 failed)…");
+            read_line()?;
+        }
+    }
+    Err("phrase confirmation failed 3 times — the key blob still exists and          `export-phrase` can restart the transcription at any time"
+        .into())
+}
+
+/// Emit the phrase through the right channel for the environment: interactive
+/// ceremony on a terminal, strict 0600 file when requested, or a notice that
+/// nothing was emitted (recoverable later via `export-phrase`).
+fn emit_phrase(
+    seed: &[u8; 32],
+    no_phrase: bool,
+    phrase_file: Option<PathBuf>,
+) -> Result<(), String> {
+    let symbols = core::seed_to_recovery_phrase(seed)?;
+    if let Some(path) = phrase_file {
+        let text: String = symbols
+            .iter()
+            .map(char::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        write_new_secret_file(&path, text.as_bytes())?;
+        println!("recovery phrase written → {} (0600 — treat it as the key itself)", path.display());
+        return Ok(());
+    }
+    if no_phrase {
+        println!("NOTE: --no-phrase given — no recovery phrase emitted. If blob AND passphrase");
+        println!("are both lost, this key is unrecoverable. `export-phrase` works while both live.");
+        return Ok(());
+    }
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        return ceremony_display_phrase(&symbols);
+    }
+    println!("NOTE: non-interactive session — no recovery phrase emitted. Nothing is lost:");
+    println!("run `origin-notary export-phrase --key <blob>` on a terminal whenever ready.");
+    Ok(())
+}
+
+fn cmd_keygen(
+    out: &Path,
+    tier: &str,
+    passphrase_file: Option<&Path>,
+    no_phrase: bool,
+    phrase_file: Option<PathBuf>,
+) -> Result<(), String> {
     let tier = core::parse_tier(tier)?;
+    let interactive = passphrase_file.is_none() && std::io::stdin().is_terminal();
     let passphrase = if let Some(p) = passphrase_file {
-        let text = fs::read_to_string(p).map_err(|e| format!("cannot read passphrase file: {e}"))?;
-        text.trim_end_matches(['\n', '\r']).to_string()
+        core::resolve_passphrase(Some(p))?.ok_or("passphrase file empty")?
+    } else if let Ok(env_pw) = std::env::var(core::PASSPHRASE_ENV) {
+        env_pw
     } else {
-        let pw = prompt_password("New key passphrase: ")
+        let p1 = prompt_password("Key passphrase: ")
             .map_err(|e| format!("passphrase prompt failed: {e}"))?;
-        if pw.len() < 8 {
-            return Err("passphrase must be at least 8 characters".into());
+        if p1.is_empty() {
+            return Err("passphrase must not be empty".into());
         }
-        let confirm = prompt_password("Confirm passphrase: ")
-            .map_err(|e| format!("passphrase prompt failed: {e}"))?;
-        if pw != confirm {
-            return Err("passphrases do not match".into());
+        if interactive {
+            let p2 = prompt_password("Confirm passphrase: ")
+                .map_err(|e| format!("passphrase prompt failed: {e}"))?;
+            if p1 != p2 {
+                return Err("passphrases do not match".into());
+            }
         }
-        pw
+        p1
     };
     if out.exists() {
         return Err(format!("refusing to overwrite existing key: {}", out.display()));
     }
-    let blob = core::new_key_blob(tier, &passphrase)?;
+    use rand::RngCore as _;
+    let mut seed = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut seed);
+    let blob = core::key_blob_from_seed(tier, &passphrase, &seed)?;
     write_new_secret_file(out, &blob)?;
     println!(
         "encrypted key written → {} ({} bytes, Argon2id {:?} tier)",
@@ -385,12 +583,78 @@ fn cmd_keygen(out: &Path, tier: &str, passphrase_file: Option<&Path>) -> Result<
         blob.len(),
         tier
     );
+    emit_phrase(&seed, no_phrase, phrase_file)?;
     println!("BACK THIS FILE UP SECURELY — losing it means losing every checkpoint sealed with it.");
-    println!(
-        "Share only the public bundle: origin-notary export-key --key {} --out pubkey.json",
-        out.display()
-    );
+    println!("Share only the public bundle: origin-notary export-key --key {} --out pubkey.json", out.display());
     Ok(())
+}
+
+fn cmd_recover_key(
+    out: &Path,
+    tier: &str,
+    passphrase_file: Option<&Path>,
+    phrase_file: Option<PathBuf>,
+) -> Result<(), String> {
+    let tier = core::parse_tier(tier)?;
+    if out.exists() {
+        return Err(format!("refusing to overwrite existing key: {}", out.display()));
+    }
+    let symbols: Vec<char> = if let Some(pf) = &phrase_file {
+        let text = fs::read_to_string(pf).map_err(|e| format!("cannot read phrase file: {e}"))?;
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        if !std::io::stdin().is_terminal() {
+            return Err("interactive recovery needs a terminal (or --phrase-file for automation)".into());
+        }
+        let _alt = AltScreen::enter();
+        println!("Enter the 24 recovery symbols on one line (spaces optional).");
+        println!("This screen is erased after use and never enters scrollback.");
+        println!();
+        print!("phrase: ");
+        let _ = std::io::stdout().flush();
+        let line = read_line()?;
+        line.chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    let seed = core::recovery_phrase_to_seed(&symbols)?;
+    let passphrase = if let Some(p) = passphrase_file {
+        core::resolve_passphrase(Some(p))?.ok_or("passphrase file empty")?
+    } else if let Ok(env_pw) = std::env::var(core::PASSPHRASE_ENV) {
+        env_pw
+    } else {
+        let p1 = prompt_password("New key passphrase: ")
+            .map_err(|e| format!("passphrase prompt failed: {e}"))?;
+        if p1.is_empty() {
+            return Err("passphrase must not be empty".into());
+        }
+        let p2 = prompt_password("Confirm passphrase: ")
+            .map_err(|e| format!("passphrase prompt failed: {e}"))?;
+        if p1 != p2 {
+            return Err("passphrases do not match".into());
+        }
+        p1
+    };
+    let blob = core::key_blob_from_seed(tier, &passphrase, &seed)?;
+    write_new_secret_file(out, &blob)?;
+
+    // Print the zero-lattice root fingerprint: recovery is only trustworthy
+    // when it reproduces the published fingerprint.
+    let (ed_pk, _) = core::ed448_keypair_from(&seed)?;
+    let (slh_pk, _) = core::slh128s_keypair_from(&seed)?;
+    let fp = core::release_root_fingerprint(&ed_pk, &slh_pk);
+    println!("recovered key written → {} (0600)", out.display());
+    println!("root_key_fingerprint: {fp}");
+    println!("VERIFY this against the published fingerprint (RELEASE-KEYS.md / signed manifests)");
+    println!("before trusting the recovery — a perfect transcription reproduces it exactly.");
+    Ok(())
+}
+
+fn cmd_export_phrase(
+    key: &Path,
+    passphrase_file: Option<&Path>,
+    phrase_file: Option<PathBuf>,
+) -> Result<(), String> {
+    let seed = load_seed_interactive(key, passphrase_file)?;
+    emit_phrase(&seed, false, phrase_file)
 }
 
 fn cmd_notarize(
