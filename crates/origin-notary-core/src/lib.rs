@@ -702,6 +702,131 @@ pub fn release_manifest_from_json(text: &str) -> Result<ReleaseManifest, String>
     Ok(manifest)
 }
 
+// ── Release-manifest signing ─────────────────────────────────────────────
+
+/// Fixed detached-proof context for release-manifest signatures. The context
+/// is part of the format contract, not an operator input: the canonical
+/// manifest is self-describing (project/version/tag/fingerprint), so a fixed
+/// domain separator removes operator fat-fingering from the ceremony.
+pub const RELEASE_SIGN_CONTEXT: &str = "origin-release-manifest-v1";
+
+/// Construct a validated release manifest. Artifacts are sorted into canonical
+/// byte-wise name order; duplicates and invalid names are refused.
+pub fn build_release_manifest(
+    project: &str,
+    version: &str,
+    tag: &str,
+    released_at_utc: &str,
+    root_key_fingerprint: &str,
+    mut artifacts: Vec<ReleaseArtifact>,
+) -> Result<ReleaseManifest, String> {
+    artifacts.sort_by(|a, b| a.name.cmp(&b.name));
+    let manifest = ReleaseManifest {
+        project: project.to_string(),
+        version: version.to_string(),
+        tag: tag.to_string(),
+        released_at_utc: released_at_utc.to_string(),
+        root_key_fingerprint: root_key_fingerprint.to_string(),
+        artifacts,
+    };
+    validate_release_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+/// Sign canonical release-manifest bytes with the release root: Ed25519+Falcon
+/// hybrid leg plus the hedged Ed448+SLH-DSA-128s zero-lattice archival leg.
+///
+/// Fails closed before signing unless the bytes are a canonical
+/// `origin-release-manifest-v1` AND the manifest's `root_key_fingerprint`
+/// matches the zero-lattice public keys derived from `seed` — the ceremony
+/// cannot sign a manifest naming a different root by mistake.
+pub fn sign_release_manifest<R: rand::RngCore + rand::CryptoRng>(
+    mut manifest_bytes: &[u8],
+    seed: &[u8; 32],
+    rng: &mut R,
+) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(manifest_bytes).map_err(|_| "release manifest is not UTF-8")?;
+    let manifest = release_manifest_from_json(text)?;
+    let (ed_pk, ed_sk) = ed448_keypair_from(seed)?;
+    let (slh_pk, slh_sk) = slh128s_keypair_from(seed)?;
+    let fp = release_root_fingerprint(&ed_pk, &slh_pk);
+    if fp != manifest.root_key_fingerprint {
+        return Err(
+            "release root key does not match manifest root_key_fingerprint — refusing to sign"
+                .into(),
+        );
+    }
+    let identity = SigningIdentity::from_seed(seed, signing_domain())
+        .map_err(|e| format!("identity: {e}"))?;
+    sign_detached_archival_hedged(
+        &mut manifest_bytes,
+        &identity,
+        Some(ArchivalSignerKey::Ed448Slh128s(&ed_sk, &slh_sk)),
+        RELEASE_SIGN_CONTEXT.as_bytes(),
+        true,
+        rng,
+    )
+    .map_err(|e| format!("seal: {e}"))
+}
+
+/// What successful release-manifest verification reports.
+#[derive(Debug, Clone)]
+pub struct ReleaseVerdict {
+    pub legs: Vec<String>,
+    pub project: String,
+    pub version: String,
+    pub tag: String,
+    pub released_at_utc: String,
+    pub root_key_fingerprint: String,
+    pub artifacts: usize,
+}
+
+/// Verify a detached proof over canonical release-manifest bytes.
+///
+/// Fails closed unless: the manifest is in canonical byte form, the public
+/// bundle carries zero-lattice keys whose fingerprint equals the manifest's
+/// `root_key_fingerprint` (root pinning), and the proof verifies under the
+/// ArchivalRoot policy with the fixed release-signing context.
+pub fn verify_release_manifest(
+    mut manifest_bytes: &[u8],
+    proof_armored: &str,
+    pks: &NotaryPublicKeys,
+) -> Result<ReleaseVerdict, String> {
+    let text = std::str::from_utf8(manifest_bytes).map_err(|_| "release manifest is not UTF-8")?;
+    let manifest = release_manifest_from_json(text)?;
+    let ed = pks.ed448_pk.as_ref().ok_or("pubkey bundle missing ed448_pk")?;
+    let slh = pks
+        .slh_dsa_128s_pk
+        .as_ref()
+        .ok_or("pubkey bundle missing slh_dsa_128s_pk")?;
+    let fp = release_root_fingerprint(ed, slh);
+    if fp != manifest.root_key_fingerprint {
+        return Err(
+            "ROOT KEY MISMATCH: pubkey bundle does not match manifest root_key_fingerprint".into(),
+        );
+    }
+    let info = origin_envelope::inspect(proof_armored.as_bytes())
+        .map_err(|e| format!("proof is structurally invalid: {e}"))?;
+    let sender_keys = pks.sender_keys_for_suites(&info.signature_suites)?;
+    let md = verify_detached_with_archival(
+        &mut manifest_bytes,
+        proof_armored.as_bytes(),
+        RELEASE_SIGN_CONTEXT.as_bytes(),
+        TrustPolicy::ArchivalRoot,
+        &sender_keys,
+    )
+    .map_err(|e| format!("PROOF DOES NOT VERIFY: {e}"))?;
+    Ok(ReleaseVerdict {
+        legs: md.legs.iter().map(|l| l.name().to_string()).collect(),
+        project: manifest.project,
+        version: manifest.version,
+        tag: manifest.tag,
+        released_at_utc: manifest.released_at_utc,
+        root_key_fingerprint: fp,
+        artifacts: manifest.artifacts.len(),
+    })
+}
+
 // ── Sealing ──────────────────────────────────────────────────────────────
 
 /// A sealed checkpoint: the canonical JSON, the armored detached proof, and
@@ -1215,6 +1340,135 @@ mod tests {
         reordered.artifacts.reverse();
         assert!(release_manifest_to_json(&reordered).is_err());
         assert!(release_manifest_from_json(&format!(" {expected}")).is_err());
+    }
+
+    fn release_test_manifest(seed: &[u8; 32]) -> ReleaseManifest {
+        let (ed_pk, _) = ed448_keypair_from(seed).unwrap();
+        let (slh_pk, _) = slh128s_keypair_from(seed).unwrap();
+        build_release_manifest(
+            "origin-crypto-sdk",
+            "0.12.0",
+            "v0.12.0",
+            "2026-12-04T00:00:00Z",
+            &release_root_fingerprint(&ed_pk, &slh_pk),
+            vec![
+                ReleaseArtifact {
+                    name: "origin-crypto-sdk-v0.12.0.tar.gz".into(),
+                    size: 10,
+                    sha3: [0x44u8; 32],
+                    blake3: [0x55u8; 32],
+                },
+                ReleaseArtifact {
+                    name: "SHA256SUMS".into(),
+                    size: 20,
+                    sha3: [0x22u8; 32],
+                    blake3: [0x33u8; 32],
+                },
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn build_release_manifest_sorts_artifacts_and_validates() {
+        let m = release_test_manifest(&test_seed());
+        assert_eq!(m.artifacts[0].name, "SHA256SUMS", "artifacts must be canonically sorted");
+        assert_eq!(m.artifacts[1].name, "origin-crypto-sdk-v0.12.0.tar.gz");
+        let json = release_manifest_to_json(&m).unwrap();
+        assert_eq!(release_manifest_from_json(&json).unwrap(), m);
+
+        // duplicate names after sorting must be refused
+        let dup = build_release_manifest(
+            "p", "1", "v1", "2026-12-04T00:00:00Z",
+            &hex::encode([0x11u8; 32]),
+            vec![
+                ReleaseArtifact { name: "a".into(), size: 1, sha3: [0u8; 32], blake3: [0u8; 32] },
+                ReleaseArtifact { name: "a".into(), size: 2, sha3: [0u8; 32], blake3: [0u8; 32] },
+            ],
+        );
+        assert!(dup.is_err(), "duplicate artifact names must be refused");
+    }
+
+    #[test]
+    fn release_sign_rejects_noncanonical_manifest() {
+        use rand::SeedableRng;
+        let m = release_test_manifest(&test_seed());
+        let canonical = release_manifest_to_json(&m).unwrap();
+        let padded = format!(" {canonical}");
+        let mut rng = rand::rngs::StdRng::from_seed([0x71u8; 32]);
+        let err = sign_release_manifest(padded.as_bytes(), &test_seed(), &mut rng).unwrap_err();
+        assert!(err.contains("canonical"), "{err}");
+    }
+
+    #[test]
+    fn release_sign_rejects_root_fingerprint_mismatch() {
+        use rand::SeedableRng;
+        let mut m = release_test_manifest(&test_seed());
+        // Valid canonical manifest, but fingerprint belongs to a different root.
+        m.root_key_fingerprint = hex::encode([0xAAu8; 32]);
+        let canonical = release_manifest_to_json(&m).unwrap();
+        let mut rng = rand::rngs::StdRng::from_seed([0x71u8; 32]);
+        let err = sign_release_manifest(canonical.as_bytes(), &test_seed(), &mut rng).unwrap_err();
+        assert!(err.contains("fingerprint"), "{err}");
+    }
+
+    #[test]
+    fn release_verify_rejects_missing_zero_lattice_pubkeys() {
+        let m = release_test_manifest(&test_seed());
+        let canonical = release_manifest_to_json(&m).unwrap();
+        // Legacy bundle shape: zero-lattice keys absent.
+        let pks = NotaryPublicKeys {
+            ed25519_pk: [0u8; 32],
+            falcon_pk: vec![],
+            slh_dsa_pk: slh_keypair_from(&test_seed()).unwrap().0,
+            ed448_pk: None,
+            slh_dsa_128s_pk: None,
+        };
+        let err = verify_release_manifest(canonical.as_bytes(), "dummy-proof", &pks).unwrap_err();
+        assert!(err.contains("ed448"), "{err}");
+    }
+
+    #[test]
+    fn release_verify_rejects_root_fingerprint_mismatch() {
+        let m = release_test_manifest(&test_seed());
+        let canonical = release_manifest_to_json(&m).unwrap();
+        // Well-formed bundle for a DIFFERENT seed: fingerprint will not match.
+        let other = [0xEEu8; 32];
+        let bundle = pubkey_bundle_json(&other).unwrap();
+        let pks = parse_pubkey_bundle(&bundle).unwrap();
+        let err = verify_release_manifest(canonical.as_bytes(), "dummy-proof", &pks).unwrap_err();
+        assert!(err.contains("ROOT KEY MISMATCH"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "debug-profile SLH-DSA-128s signing is minutes-scale; run in release mode"]
+    fn release_manifest_sign_verify_roundtrip_zero_lattice() {
+        use rand::SeedableRng;
+        let seed = test_seed();
+        let m = release_test_manifest(&seed);
+        let canonical = release_manifest_to_json(&m).unwrap();
+        let mut rng = rand::rngs::StdRng::from_seed([0x71u8; 32]);
+        let proof = sign_release_manifest(canonical.as_bytes(), &seed, &mut rng).unwrap();
+        let proof_text = String::from_utf8(proof).unwrap();
+
+        let bundle = pubkey_bundle_json(&seed).unwrap();
+        let pks = parse_pubkey_bundle(&bundle).unwrap();
+        let verdict = verify_release_manifest(canonical.as_bytes(), &proof_text, &pks).unwrap();
+        assert_eq!(verdict.project, "origin-crypto-sdk");
+        assert_eq!(verdict.tag, "v0.12.0");
+        assert_eq!(verdict.artifacts, 2);
+        assert_eq!(verdict.legs.len(), 2, "hybrid + zero-lattice legs");
+
+        // Wrong key must fail closed.
+        let wrong_bundle = pubkey_bundle_json(&[0xEEu8; 32]).unwrap();
+        let wrong = parse_pubkey_bundle(&wrong_bundle).unwrap();
+        assert!(verify_release_manifest(canonical.as_bytes(), &proof_text, &wrong).is_err());
+
+        // Tampered manifest bytes must fail closed.
+        let mut tampered = canonical.clone().into_bytes();
+        let i = tampered.len() / 2;
+        tampered[i] = if tampered[i] == b'A' { b'B' } else { b'A' };
+        assert!(verify_release_manifest(&tampered, &proof_text, &pks).is_err());
     }
 
     #[test]

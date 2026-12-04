@@ -182,6 +182,65 @@ enum Cmd {
         #[arg(short, long)]
         checkpoint: PathBuf,
     },
+    /// Build a canonical `origin-release-manifest-v1` from release artifact
+    /// files. Artifacts are recorded by basename and sorted canonically;
+    /// the root fingerprint is computed from the exported public bundle.
+    ReleaseManifest {
+        /// Release artifact files to include.
+        #[arg(required = true)]
+        artifacts: Vec<PathBuf>,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        tag: String,
+        /// Exported root public-key bundle (from `export-key`) — the
+        /// root_key_fingerprint is computed from its zero-lattice keys.
+        #[arg(long)]
+        root_pubkey: PathBuf,
+        /// RFC3339 UTC timestamp (default: now). Pass a fixed value to make
+        /// rehearsal output reproducible.
+        #[arg(long)]
+        released_at: Option<String>,
+        /// Where to write the canonical manifest JSON.
+        #[arg(short, long, default_value = "release-manifest.json")]
+        out: PathBuf,
+    },
+    /// Sign a canonical release manifest with the release root key
+    /// (hybrid + hedged Ed448+SLH-DSA-128s zero-lattice legs). Fails closed
+    /// if the manifest is non-canonical or names a different root key.
+    ReleaseSign {
+        /// Canonical release manifest file (exact bytes are signed).
+        manifest: PathBuf,
+        /// Key file: the encrypted release-root blob (from `keygen`).
+        #[arg(short, long)]
+        key: PathBuf,
+        /// Read the key passphrase from this file instead of a hidden prompt
+        /// or the ORIGIN_NOTARY_PASSPHRASE environment variable.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Output proof path (default: manifest path with `.json` → `.osig`).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a signed release manifest fully offline: canonical byte form,
+    /// root-key pinning, proof under the ArchivalRoot policy, and (with
+    /// --files) artifact digests on disk.
+    ReleaseVerify {
+        /// Canonical release manifest file.
+        manifest: PathBuf,
+        /// Detached proof path (default: manifest path with `.json` → `.osig`).
+        #[arg(short, long)]
+        proof: Option<PathBuf>,
+        /// Exported root public-key bundle — verification needs no secrets.
+        #[arg(long)]
+        pubkey: PathBuf,
+        /// Directory containing the release artifacts; every artifact in the
+        /// manifest is re-digested and compared. Exit 2 on drift/missing.
+        #[arg(long)]
+        files: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -236,6 +295,23 @@ fn run(cmd: Cmd) -> Result<(), String> {
             cmd_verify_proof(&receipt, pubkey, file)
         }
         Cmd::Anchor { checkpoint } => cmd_anchor(&checkpoint),
+        Cmd::ReleaseManifest { artifacts, project, version, tag, root_pubkey, released_at, out } => {
+            cmd_release_manifest(
+                &artifacts,
+                &project,
+                &version,
+                &tag,
+                &root_pubkey,
+                released_at.as_deref(),
+                &out,
+            )
+        }
+        Cmd::ReleaseSign { manifest, key, passphrase_file, out } => {
+            cmd_release_sign(&manifest, &key, passphrase_file.as_deref(), out)
+        }
+        Cmd::ReleaseVerify { manifest, proof, pubkey, files } => {
+            cmd_release_verify(&manifest, proof, &pubkey, files)
+        }
     }
 }
 
@@ -611,10 +687,161 @@ fn cmd_anchor(checkpoint: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ── Release-manifest commands ────────────────────────────────────────────
+
+/// Default proof path: `release-manifest.json` → `release-manifest.osig`;
+/// any other name gets `.osig` appended.
+fn default_proof_path(manifest: &Path) -> PathBuf {
+    let s = manifest.as_os_str().to_string_lossy();
+    match s.strip_suffix(".json") {
+        Some(stem) => PathBuf::from(format!("{stem}.osig")),
+        None => PathBuf::from(format!("{s}.osig")),
+    }
+}
+
+fn cmd_release_manifest(
+    artifacts: &[PathBuf],
+    project: &str,
+    version: &str,
+    tag: &str,
+    root_pubkey: &Path,
+    released_at: Option<&str>,
+    out: &Path,
+) -> Result<(), String> {
+    let bundle_text = fs::read_to_string(root_pubkey)
+        .map_err(|e| format!("cannot read root pubkey bundle: {e}"))?;
+    let pks = core::parse_pubkey_bundle(&bundle_text)?;
+    let ed = pks
+        .ed448_pk
+        .as_ref()
+        .ok_or("root pubkey bundle missing ed448_pk — re-export with a zero-lattice-capable version")?;
+    let slh = pks
+        .slh_dsa_128s_pk
+        .as_ref()
+        .ok_or("root pubkey bundle missing slh_dsa_128s_pk — re-export with a zero-lattice-capable version")?;
+    let fp = core::release_root_fingerprint(ed, slh);
+
+    let mut entries = Vec::new();
+    for path in artifacts {
+        if !path.is_file() {
+            return Err(format!("{} is not a file", path.display()));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{} has a non-UTF-8 file name", path.display()))?
+            .to_string();
+        let (size, sha3, blake3) = core::dual_digest_file(path)?;
+        entries.push(core::ReleaseArtifact { name, size, sha3, blake3 });
+    }
+
+    let ts = match released_at {
+        Some(t) => {
+            chrono::DateTime::parse_from_rfc3339(t)
+                .map_err(|e| format!("--released-at is not valid RFC3339: {e}"))?;
+            t.to_string()
+        }
+        None => chrono::Utc::now().to_rfc3339(),
+    };
+
+    let manifest = core::build_release_manifest(project, version, tag, &ts, &fp, entries)?;
+    let json = core::release_manifest_to_json(&manifest)?;
+    fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("release manifest → {} ({} artifacts)", out.display(), manifest.artifacts.len());
+    println!("  project:   {project} {version} ({tag})");
+    println!("  root_fp:   {fp}");
+    println!("  sign with: origin-notary release-sign {} --key <root.blob>", out.display());
+    Ok(())
+}
+
+fn cmd_release_sign(
+    manifest: &Path,
+    key: &Path,
+    passphrase_file: Option<&Path>,
+    out: Option<PathBuf>,
+) -> Result<(), String> {
+    warn_if_legacy(key);
+    let bytes = fs::read(manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
+    let seed = load_seed_interactive(key, passphrase_file)?;
+    let mut rng = rand::thread_rng();
+    let proof = core::sign_release_manifest(&bytes, &seed, &mut rng)?;
+    let out = out.unwrap_or_else(|| default_proof_path(manifest));
+    fs::write(&out, &proof).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("signed {} → {}", manifest.display(), out.display());
+    println!("  publish the manifest and proof byte-exact — never reformat the JSON.");
+    println!(
+        "  verify with: origin-notary release-verify {} --pubkey <root.pubkey.json> --files <dir>",
+        manifest.display()
+    );
+    Ok(())
+}
+
+fn cmd_release_verify(
+    manifest: &Path,
+    proof: Option<PathBuf>,
+    pubkey: &Path,
+    files_root: Option<PathBuf>,
+) -> Result<(), String> {
+    let bytes = fs::read(manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
+    let proof_path = proof.unwrap_or_else(|| default_proof_path(manifest));
+    let proof_text = fs::read_to_string(&proof_path)
+        .map_err(|e| format!("cannot read proof {}: {e}", proof_path.display()))?;
+    let bundle_text = fs::read_to_string(pubkey)
+        .map_err(|e| format!("cannot read pubkey bundle: {e}"))?;
+    let pks = core::parse_pubkey_bundle(&bundle_text)?;
+    let verdict = core::verify_release_manifest(&bytes, &proof_text, &pks)?;
+    println!("OK");
+    println!("  legs:      {}", verdict.legs.join(" + "));
+    println!("  project:   {} {} ({})", verdict.project, verdict.version, verdict.tag);
+    println!("  released:  {}", verdict.released_at_utc);
+    println!("  root_fp:   {}", verdict.root_key_fingerprint);
+    println!("  artifacts: {}", verdict.artifacts);
+
+    if let Some(dir) = files_root {
+        let text = std::str::from_utf8(&bytes).map_err(|_| "manifest is not UTF-8")?;
+        let parsed = core::release_manifest_from_json(text)?;
+        let mut drifted = 0usize;
+        let mut missing = 0usize;
+        for artifact in &parsed.artifacts {
+            // Names are validated portable relative paths — no `..` segments.
+            let path = dir.join(&artifact.name);
+            if !path.is_file() {
+                println!("MISSING: {}", artifact.name);
+                missing += 1;
+                continue;
+            }
+            let (size, sha3, blake3) = core::dual_digest_file(&path)?;
+            if size != artifact.size || sha3 != artifact.sha3 || blake3 != artifact.blake3 {
+                println!("DRIFT:   {} (content differs from the signed manifest)", artifact.name);
+                drifted += 1;
+            }
+        }
+        if drifted > 0 || missing > 0 {
+            println!("  local files: {drifted} DRIFTED, {missing} MISSING — do not trust this artifact set");
+            exit(2);
+        }
+        println!("  local files: all {} artifacts match the signed manifest", parsed.artifacts.len());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::write_new_secret_file;
+    use super::{default_proof_path, write_new_secret_file};
     use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn test_default_proof_path() {
+        assert_eq!(
+            default_proof_path(Path::new("dist/release-manifest.json")),
+            Path::new("dist/release-manifest.osig")
+        );
+        assert_eq!(
+            default_proof_path(Path::new("manifest")),
+            Path::new("manifest.osig")
+        );
+    }
 
     #[test]
     fn test_write_new_secret_file_uses_0600_and_refuses_overwrite() {
