@@ -33,3 +33,4 @@ Zero-lattice signing is minute-scale in debug builds; always use
 Commits stay unpushed unless the user explicitly says otherwise.
 `docs/ROADMAP.md` has a pre-existing unrelated modification — do not sweep it
 into unrelated commits.
+- The release-root ceremony also exists in Origin Shield: Release Root tab → `/api/release/*` (see `crates/origin-shield/src/api_release.rs`). Same blobs and formats as the CLI; `sign` is Presence-gated.
