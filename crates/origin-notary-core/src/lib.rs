@@ -677,6 +677,9 @@ fn validate_release_manifest(manifest: &ReleaseManifest) -> Result<(), String> {
     {
         return Err("release manifest metadata fields must be non-empty".into());
     }
+    if !valid_iso_utc(&manifest.released_at_utc) {
+        return Err("released_at_utc must be ISO UTC `YYYY-MM-DDTHH:MM:SSZ`".into());
+    }
     if manifest.root_key_fingerprint.len() != 64
         || !manifest
             .root_key_fingerprint
@@ -1776,6 +1779,18 @@ pub fn release_grant_from_json(text: &str) -> Result<ReleaseGrant, String> {
     if grant_body_json(&g, true) != text {
         return Err("grant is not in canonical byte form".into());
     }
+    for (t, what) in [
+        (&g.issued_at_utc, "issued_at_utc"),
+        (&g.not_before_utc, "not_before_utc"),
+        (&g.expires_at_utc, "expires_at_utc"),
+    ] {
+        if !valid_iso_utc(t) {
+            return Err(format!("grant {what} must be ISO UTC `YYYY-MM-DDTHH:MM:SSZ`"));
+        }
+    }
+    if g.expires_at_utc <= g.not_before_utc {
+        return Err("grant expires_at_utc must be after not_before_utc".into());
+    }
     Ok(g)
 }
 
@@ -1869,6 +1884,9 @@ pub fn release_revocation_from_json(text: &str) -> Result<ReleaseRevocation, Str
     if release_revocation_to_json(&r) != text {
         return Err("revocation is not in canonical byte form".into());
     }
+    if !valid_iso_utc(&r.revoked_at_utc) {
+        return Err("revocation revoked_at_utc must be ISO UTC `YYYY-MM-DDTHH:MM:SSZ`".into());
+    }
     Ok(r)
 }
 
@@ -1920,10 +1938,13 @@ pub fn verify_release_chain(
     let grant = verify_release_grant(grant_bytes, grant_proof, root_pks)?;
 
     for (rev_bytes, rev_proof) in revocations {
-        if let Ok(rev) = verify_release_revocation(rev_bytes, rev_proof, root_pks) {
-            if rev.grant_id == grant.grant_id {
-                return Err(format!("GRANT REVOKED at {} — refusing chain", rev.revoked_at_utc));
-            }
+        // The consumer explicitly presented this file as a revocation:
+        // anything that does not verify cleanly is corruption or tampering,
+        // not absence — fail closed rather than silently skipping it.
+        let rev = verify_release_revocation(rev_bytes, rev_proof, root_pks)
+            .map_err(|e| format!("presented revocation is invalid: {e}"))?;
+        if rev.grant_id == grant.grant_id {
+            return Err(format!("GRANT REVOKED at {} — refusing chain", rev.revoked_at_utc));
         }
     }
 
@@ -1939,6 +1960,12 @@ pub fn verify_release_chain(
             "SCOPE VIOLATION: grant covers `{}` but manifest is `{}`",
             grant.project, manifest.project
         ));
+    }
+    if manifest.root_key_fingerprint != grant.root_key_fingerprint {
+        return Err(
+            "ROOT INCONSISTENCY: manifest root_key_fingerprint does not match the grant's root"
+                .into(),
+        );
     }
     if manifest.released_at_utc < grant.not_before_utc || manifest.released_at_utc > grant.expires_at_utc {
         return Err(format!(
@@ -2079,7 +2106,99 @@ mod grant_tests {
         ).unwrap_err();
         assert!(err.contains("REVOKED"), "{err}");
 
+        // F2 regression: a presented revocation that does NOT verify must
+        // fail closed, not be silently skipped.
+        let garbage_rev_doc = br#"{"format":"origin-release-revocation-v1","grant_id":"x","revoked_at_utc":"2026-12-05T00:00:00Z","reason":""}"#;
+        let err = verify_release_chain(
+            mjson.as_bytes(), &mproof, &op_pks,
+            grant_json.as_bytes(), &grant_proof, &root_pks,
+            &[(garbage_rev_doc.as_slice(), "not-a-proof")],
+        ).unwrap_err();
+        assert!(err.contains("presented revocation is invalid"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "debug-profile SLH-DSA signing is minutes-scale; run in release mode"]
+    fn chain_rejects_manifest_root_inconsistent_with_grant() {
+        // F1 regression: a manifest whose declared root differs from the
+        // grant's root must fail in chain mode even when the op-key proof
+        // itself verifies over those exact bytes.
+        let mut rng = rand::thread_rng();
+        let root_seed = [0x31u8; 32];
+        let op_seed = [0x32u8; 32];
+        let foreign_seed = [0x33u8; 32];
+        let root_pks = parse_pubkey_bundle(&pubkey_bundle_json(&root_seed).unwrap()).unwrap();
+        let op_pks = parse_pubkey_bundle(&pubkey_bundle_json(&op_seed).unwrap()).unwrap();
+        let foreign_pks = parse_pubkey_bundle(&pubkey_bundle_json(&foreign_seed).unwrap()).unwrap();
+        let root_fp = key_fingerprint_of(&root_pks).unwrap();
+        let foreign_fp = key_fingerprint_of(&foreign_pks).unwrap();
+
+        let grant = build_release_grant(
+            "origin-crypto-sdk", &root_fp, &key_fingerprint_of(&op_pks).unwrap(),
+            "2026-12-04T00:00:00Z", "2026-12-04T00:00:00Z", "2027-06-04T00:00:00Z",
+        ).unwrap();
+        let grant_json = release_grant_to_json(&grant).unwrap();
+        let grant_proof = String::from_utf8(
+            sign_release_grant(grant_json.as_bytes(), &root_seed, &mut rng).unwrap()
+        ).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("f1-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let art = dir.join("a.bin");
+        std::fs::write(&art, b"artifact").unwrap();
+        let (size, sha3, blake3) = dual_digest_file(&art).unwrap();
+        let manifest = build_release_manifest(
+            "origin-crypto-sdk", "0.13.0", "v0.13.0", "2026-12-04T12:00:00Z", &foreign_fp,
+            vec![ReleaseArtifact { name: "a.bin".into(), size, sha3, blake3 }],
+        ).unwrap();
+        let mjson = release_manifest_to_json(&manifest).unwrap();
+        let mproof = String::from_utf8(
+            sign_release_manifest_operational(mjson.as_bytes(), &op_seed, &grant, &mut rng).unwrap()
+        ).unwrap();
+
+        let err = verify_release_chain(
+            mjson.as_bytes(), &mproof, &op_pks,
+            grant_json.as_bytes(), &grant_proof, &root_pks, &[],
+        ).unwrap_err();
+        assert!(err.contains("ROOT INCONSISTENCY"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iso_shape_enforced_on_all_timestamp_fields() {
+        // F3 regression: non-ISO timestamps must be rejected in every
+        // canonical document type, at build AND parse time.
+        let fp = hex::encode([0x11u8; 32]);
+        let zeros = hex::encode([0u8; 32]);
+        let art = ReleaseArtifact { name: "a".into(), size: 1, sha3: [0u8; 32], blake3: [0u8; 32] };
+
+        assert!(build_release_manifest("p", "1", "v1", "not-a-date", &fp, vec![art]).is_err());
+        let bad_manifest = format!(
+            r#"{{"format":"origin-release-manifest-v1","project":"p","version":"1","tag":"v1","released_at_utc":"not-a-date","root_key_fingerprint":"{fp}","artifacts":[{{"name":"a","size":1,"sha3_256":"{zeros}","blake3":"{zeros}"}}]}}"#
+        );
+        assert!(release_manifest_from_json(&bad_manifest).is_err(), "non-ISO manifest must fail parse");
+
+        let body = format!(
+            r#"{{"format":"origin-release-grant-v1","project":"p","root_key_fingerprint":"{fp}","operational_key_fingerprint":"{fp}","issued_at_utc":"x","not_before_utc":"2026-12-04T00:00:00Z","expires_at_utc":"2027-06-04T00:00:00Z"}}"#
+        );
+        let mut h = Blake3::new();
+        h.update(GRANT_ID_DOMAIN);
+        h.update(body.as_bytes());
+        let gid = hex::encode(h.finalize().as_bytes());
+        let grant_text = format!(
+            r#"{{"format":"origin-release-grant-v1","grant_id":"{gid}","project":"p","root_key_fingerprint":"{fp}","operational_key_fingerprint":"{fp}","issued_at_utc":"x","not_before_utc":"2026-12-04T00:00:00Z","expires_at_utc":"2027-06-04T00:00:00Z"}}"#
+        );
+        assert!(release_grant_from_json(&grant_text).is_err(), "non-ISO grant must fail parse");
+
+        let rev_text = r#"{"format":"origin-release-revocation-v1","grant_id":"x","revoked_at_utc":"x","reason":""}"#;
+        assert!(release_revocation_from_json(rev_text).is_err());
+
+        let cont_text = format!(
+            r#"{{"format":"origin-release-continuity-v1","root_key_fingerprint":"{fp}","successor_key_fingerprint":"{fp}","declared_at_utc":"x","note":""}}"#
+        );
+        assert!(release_continuity_from_json(&cont_text).is_err());
     }
 }
 
@@ -2129,6 +2248,9 @@ pub fn release_continuity_from_json(text: &str) -> Result<ReleaseContinuity, Str
     };
     if release_continuity_to_json(&c) != text {
         return Err("continuity document is not in canonical byte form".into());
+    }
+    if !valid_iso_utc(&c.declared_at_utc) {
+        return Err("continuity declared_at_utc must be ISO UTC `YYYY-MM-DDTHH:MM:SSZ`".into());
     }
     Ok(c)
 }
