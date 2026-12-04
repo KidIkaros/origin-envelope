@@ -265,6 +265,10 @@ enum Cmd {
         /// Output proof path (default: manifest path with `.json` → `.osig`).
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Operational mode: sign under this grant with the operational key
+        /// (the blob given by --key is then the operational key, not the root).
+        #[arg(long)]
+        grant: Option<PathBuf>,
     },
     /// Verify a signed release manifest fully offline: canonical byte form,
     /// root-key pinning, proof under the ArchivalRoot policy, and (with
@@ -282,6 +286,78 @@ enum Cmd {
         /// manifest is re-digested and compared. Exit 2 on drift/missing.
         #[arg(long)]
         files: Option<PathBuf>,
+        /// Chain verification: verify the grant chain instead of direct root
+        /// pinning. Requires --grant and --op-pubkey.
+        #[arg(long)]
+        chain: bool,
+        /// Canonical grant file for chain verification (proof at <file with .json→.osig>).
+        #[arg(long)]
+        grant: Option<PathBuf>,
+        /// Operational public-key bundle for chain verification.
+        #[arg(long)]
+        op_pubkey: Option<PathBuf>,
+        /// Revocation files to check (repeatable); a validly-signed revocation
+        /// of the grant fails the chain closed.
+        #[arg(long)]
+        revocation: Vec<PathBuf>,
+    },
+    /// Issue a root-signed grant delegating release-signing authority to an
+    /// operational key. This is a ROOT ceremony — run it cold.
+    GrantIssue {
+        /// Project scope (must match manifests exactly).
+        #[arg(long)]
+        project: String,
+        /// Operational public-key bundle being authorized.
+        #[arg(long)]
+        op_pubkey: PathBuf,
+        /// Window start, strict ISO UTC YYYY-MM-DDTHH:MM:SSZ.
+        #[arg(long)]
+        not_before: String,
+        /// Window end, strict ISO UTC YYYY-MM-DDTHH:MM:SSZ.
+        #[arg(long)]
+        expires: String,
+        /// Issue time (default: now, UTC).
+        #[arg(long)]
+        issued_at: Option<String>,
+        /// Root key blob (cold).
+        #[arg(short, long)]
+        key: PathBuf,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Where to write the canonical grant JSON.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Verify a signed grant against the root public-key bundle.
+    GrantVerify {
+        /// Canonical grant file.
+        grant: PathBuf,
+        /// Grant proof (default: grant path with `.json` → `.osig`).
+        #[arg(short, long)]
+        proof: Option<PathBuf>,
+        /// Exported ROOT public-key bundle.
+        #[arg(long)]
+        pubkey: PathBuf,
+    },
+    /// Issue a root-signed revocation of a grant. ROOT ceremony — run it cold.
+    RevokeGrant {
+        /// Canonical grant file being revoked (its id is extracted).
+        #[arg(long)]
+        grant: PathBuf,
+        /// Human-readable reason.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Revocation time (default: now, UTC).
+        #[arg(long)]
+        revoked_at: Option<String>,
+        /// Root key blob (cold).
+        #[arg(short, long)]
+        key: PathBuf,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Where to write the canonical revocation JSON.
+        #[arg(short, long)]
+        out: PathBuf,
     },
 }
 
@@ -354,13 +430,107 @@ fn run(cmd: Cmd) -> Result<(), String> {
                 &out,
             )
         }
-        Cmd::ReleaseSign { manifest, key, passphrase_file, out } => {
-            cmd_release_sign(&manifest, &key, passphrase_file.as_deref(), out)
+        Cmd::ReleaseSign { manifest, key, passphrase_file, out, grant } => {
+            cmd_release_sign(&manifest, &key, passphrase_file.as_deref(), out, grant)
         }
-        Cmd::ReleaseVerify { manifest, proof, pubkey, files } => {
-            cmd_release_verify(&manifest, proof, &pubkey, files)
+        Cmd::ReleaseVerify { manifest, proof, pubkey, files, chain, grant, op_pubkey, revocation } => {
+            cmd_release_verify(&manifest, proof, &pubkey, files, chain, grant, op_pubkey, revocation)
+        }
+        Cmd::GrantIssue { project, op_pubkey, not_before, expires, issued_at, key, passphrase_file, out } => {
+            cmd_grant_issue(&project, &op_pubkey, &not_before, &expires, issued_at.as_deref(), &key, passphrase_file.as_deref(), &out)
+        }
+        Cmd::GrantVerify { grant, proof, pubkey } => cmd_grant_verify(&grant, proof, &pubkey),
+        Cmd::RevokeGrant { grant, reason, revoked_at, key, passphrase_file, out } => {
+            cmd_revoke_grant(&grant, &reason, revoked_at.as_deref(), &key, passphrase_file.as_deref(), &out)
         }
     }
+}
+
+fn now_z() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn cmd_grant_issue(
+    project: &str,
+    op_pubkey: &Path,
+    not_before: &str,
+    expires: &str,
+    issued_at: Option<&str>,
+    key: &Path,
+    passphrase_file: Option<&Path>,
+    out: &Path,
+) -> Result<(), String> {
+    warn_if_legacy(key);
+    let bundle_text = fs::read_to_string(op_pubkey)
+        .map_err(|e| format!("cannot read operational pubkey bundle: {e}"))?;
+    let op_pks = core::parse_pubkey_bundle(&bundle_text)?;
+    let ed = op_pks.ed448_pk.as_ref().ok_or("op pubkey bundle missing ed448_pk")?;
+    let slh = op_pks.slh_dsa_128s_pk.as_ref().ok_or("op pubkey bundle missing slh_dsa_128s_pk")?;
+    let op_fp = core::release_root_fingerprint(ed, slh);
+    let seed = load_seed_interactive(key, passphrase_file)?;
+    let (red_pk, _) = core::ed448_keypair_from(&seed)?;
+    let (rslh_pk, _) = core::slh128s_keypair_from(&seed)?;
+    let root_fp = core::release_root_fingerprint(&red_pk, &rslh_pk);
+    let issued = issued_at.map(str::to_string).unwrap_or_else(now_z);
+    let grant = core::build_release_grant(project, &root_fp, &op_fp, &issued, not_before, expires)?;
+    let json = core::release_grant_to_json(&grant)?;
+    let mut rng = rand::thread_rng();
+    let proof = core::sign_release_grant(json.as_bytes(), &seed, &mut rng)?;
+    fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    let proof_path = default_proof_path(out);
+    fs::write(&proof_path, &proof).map_err(|e| format!("cannot write {}: {e}", proof_path.display()))?;
+    println!("grant issued for project `{project}`");
+    println!("  grant_id:  {}", grant.grant_id);
+    println!("  op_fp:     {op_fp}");
+    println!("  window:    {not_before} .. {expires}");
+    println!("  grant:     {} (+ {})", out.display(), proof_path.display());
+    println!("  publish the grant and proof byte-exact alongside RELEASE-KEYS.md.");
+    Ok(())
+}
+
+fn cmd_grant_verify(grant: &Path, proof: Option<PathBuf>, pubkey: &Path) -> Result<(), String> {
+    let bytes = fs::read(grant).map_err(|e| format!("cannot read grant: {e}"))?;
+    let proof_path = proof.unwrap_or_else(|| default_proof_path(grant));
+    let proof_text = fs::read_to_string(&proof_path)
+        .map_err(|e| format!("cannot read proof {}: {e}", proof_path.display()))?;
+    let bundle_text = fs::read_to_string(pubkey)
+        .map_err(|e| format!("cannot read root pubkey bundle: {e}"))?;
+    let pks = core::parse_pubkey_bundle(&bundle_text)?;
+    let g = core::verify_release_grant(&bytes, &proof_text, &pks)?;
+    println!("OK");
+    println!("  grant_id:  {}", g.grant_id);
+    println!("  project:   {}", g.project);
+    println!("  op_fp:     {}", g.operational_key_fingerprint);
+    println!("  window:    {} .. {}", g.not_before_utc, g.expires_at_utc);
+    Ok(())
+}
+
+fn cmd_revoke_grant(
+    grant: &Path,
+    reason: &str,
+    revoked_at: Option<&str>,
+    key: &Path,
+    passphrase_file: Option<&Path>,
+    out: &Path,
+) -> Result<(), String> {
+    warn_if_legacy(key);
+    let text = fs::read_to_string(grant).map_err(|e| format!("cannot read grant: {e}"))?;
+    let g = core::release_grant_from_json(&text)?;
+    let rev = core::ReleaseRevocation {
+        grant_id: g.grant_id.clone(),
+        revoked_at_utc: revoked_at.map(str::to_string).unwrap_or_else(now_z),
+        reason: reason.to_string(),
+    };
+    let json = core::release_revocation_to_json(&rev);
+    let seed = load_seed_interactive(key, passphrase_file)?;
+    let mut rng = rand::thread_rng();
+    let proof = core::sign_release_revocation(json.as_bytes(), &seed, &mut rng)?;
+    fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    let proof_path = default_proof_path(out);
+    fs::write(&proof_path, &proof).map_err(|e| format!("cannot write {}: {e}", proof_path.display()))?;
+    println!("revocation issued for grant {}", g.grant_id);
+    println!("  distribute byte-exact with the proof — verifiers fail closed on it.");
+    Ok(())
 }
 
 // ── Thin wrappers (prompts + printing only; logic in core) ───────────────
@@ -1005,7 +1175,7 @@ fn cmd_release_manifest(
                 .map_err(|e| format!("--released-at is not valid RFC3339: {e}"))?;
             t.to_string()
         }
-        None => chrono::Utc::now().to_rfc3339(),
+        None => chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
     };
 
     let manifest = core::build_release_manifest(project, version, tag, &ts, &fp, entries)?;
@@ -1023,12 +1193,21 @@ fn cmd_release_sign(
     key: &Path,
     passphrase_file: Option<&Path>,
     out: Option<PathBuf>,
+    grant: Option<PathBuf>,
 ) -> Result<(), String> {
     warn_if_legacy(key);
     let bytes = fs::read(manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
     let seed = load_seed_interactive(key, passphrase_file)?;
     let mut rng = rand::thread_rng();
-    let proof = core::sign_release_manifest(&bytes, &seed, &mut rng)?;
+    let proof = match grant {
+        Some(grant_path) => {
+            let gtext = fs::read_to_string(&grant_path)
+                .map_err(|e| format!("cannot read grant: {e}"))?;
+            let g = core::release_grant_from_json(&gtext)?;
+            core::sign_release_manifest_operational(&bytes, &seed, &g, &mut rng)?
+        }
+        None => core::sign_release_manifest(&bytes, &seed, &mut rng)?,
+    };
     let out = out.unwrap_or_else(|| default_proof_path(manifest));
     fs::write(&out, &proof).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!("signed {} → {}", manifest.display(), out.display());
@@ -1045,6 +1224,10 @@ fn cmd_release_verify(
     proof: Option<PathBuf>,
     pubkey: &Path,
     files_root: Option<PathBuf>,
+    chain: bool,
+    grant: Option<PathBuf>,
+    op_pubkey: Option<PathBuf>,
+    revocations: Vec<PathBuf>,
 ) -> Result<(), String> {
     let bytes = fs::read(manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
     let proof_path = proof.unwrap_or_else(|| default_proof_path(manifest));
@@ -1053,7 +1236,34 @@ fn cmd_release_verify(
     let bundle_text = fs::read_to_string(pubkey)
         .map_err(|e| format!("cannot read pubkey bundle: {e}"))?;
     let pks = core::parse_pubkey_bundle(&bundle_text)?;
-    let verdict = core::verify_release_manifest(&bytes, &proof_text, &pks)?;
+    let verdict = if chain {
+        let grant_path = grant.ok_or("--chain requires --grant")?;
+        let op_pubkey_path = op_pubkey.ok_or("--chain requires --op-pubkey")?;
+        let grant_bytes = fs::read(&grant_path).map_err(|e| format!("cannot read grant: {e}"))?;
+        let grant_proof_path = default_proof_path(&grant_path);
+        let grant_proof = fs::read_to_string(&grant_proof_path)
+            .map_err(|e| format!("cannot read grant proof {}: {e}", grant_proof_path.display()))?;
+        let op_text = fs::read_to_string(&op_pubkey_path)
+            .map_err(|e| format!("cannot read operational pubkey bundle: {e}"))?;
+        let op_pks = core::parse_pubkey_bundle(&op_text)?;
+        let mut revs = Vec::new();
+        for r in &revocations {
+            let rb = fs::read(r).map_err(|e| format!("cannot read revocation {}: {e}", r.display()))?;
+            let rp = default_proof_path(r);
+            let rt = fs::read_to_string(&rp)
+                .map_err(|e| format!("cannot read revocation proof {}: {e}", rp.display()))?;
+            revs.push((rb, rt));
+        }
+        let rev_refs: Vec<(&[u8], &str)> = revs.iter().map(|(b, t)| (b.as_slice(), t.as_str())).collect();
+        let cv = core::verify_release_chain(
+            &bytes, &proof_text, &op_pks, &grant_bytes, &grant_proof, &pks, &rev_refs,
+        )?;
+        println!("  chain:     grant {} (expires {})", cv.grant_id, cv.grant_expires_at_utc);
+        println!("  op_fp:     {}", cv.operational_key_fingerprint);
+        cv.release
+    } else {
+        core::verify_release_manifest(&bytes, &proof_text, &pks)?
+    };
     println!("OK");
     println!("  legs:      {}", verdict.legs.join(" + "));
     println!("  project:   {} {} ({})", verdict.project, verdict.version, verdict.tag);
