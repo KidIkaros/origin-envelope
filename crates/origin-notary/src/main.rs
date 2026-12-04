@@ -328,6 +328,38 @@ enum Cmd {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Declare a successor root key: the current root signs a continuity
+    /// precommitment. ROOT ceremony — run it cold, publish it early.
+    ContinuityDeclare {
+        /// Successor root public-key bundle.
+        #[arg(long)]
+        successor_pubkey: PathBuf,
+        /// Free-form note (e.g. planned rotation window).
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Declaration time (default: now, UTC).
+        #[arg(long)]
+        declared_at: Option<String>,
+        /// Current root key blob (cold).
+        #[arg(short, long)]
+        key: PathBuf,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Where to write the canonical continuity document.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Verify a continuity document against the current root public-key bundle.
+    ContinuityVerify {
+        /// Canonical continuity document.
+        document: PathBuf,
+        /// Proof (default: document path with `.json` → `.osig`).
+        #[arg(short, long)]
+        proof: Option<PathBuf>,
+        /// Exported current-root public-key bundle.
+        #[arg(long)]
+        pubkey: PathBuf,
+    },
     /// Verify a signed grant against the root public-key bundle.
     GrantVerify {
         /// Canonical grant file.
@@ -440,6 +472,10 @@ fn run(cmd: Cmd) -> Result<(), String> {
             cmd_grant_issue(&project, &op_pubkey, &not_before, &expires, issued_at.as_deref(), &key, passphrase_file.as_deref(), &out)
         }
         Cmd::GrantVerify { grant, proof, pubkey } => cmd_grant_verify(&grant, proof, &pubkey),
+        Cmd::ContinuityDeclare { successor_pubkey, note, declared_at, key, passphrase_file, out } => {
+            cmd_continuity_declare(&successor_pubkey, &note, declared_at.as_deref(), &key, passphrase_file.as_deref(), &out)
+        }
+        Cmd::ContinuityVerify { document, proof, pubkey } => cmd_continuity_verify(&document, proof, &pubkey),
         Cmd::RevokeGrant { grant, reason, revoked_at, key, passphrase_file, out } => {
             cmd_revoke_grant(&grant, &reason, revoked_at.as_deref(), &key, passphrase_file.as_deref(), &out)
         }
@@ -485,6 +521,63 @@ fn cmd_grant_issue(
     println!("  window:    {not_before} .. {expires}");
     println!("  grant:     {} (+ {})", out.display(), proof_path.display());
     println!("  publish the grant and proof byte-exact alongside RELEASE-KEYS.md.");
+    Ok(())
+}
+
+fn cmd_continuity_declare(
+    successor_pubkey: &Path,
+    note: &str,
+    declared_at: Option<&str>,
+    key: &Path,
+    passphrase_file: Option<&Path>,
+    out: &Path,
+) -> Result<(), String> {
+    warn_if_legacy(key);
+    let succ_text = fs::read_to_string(successor_pubkey)
+        .map_err(|e| format!("cannot read successor pubkey bundle: {e}"))?;
+    let succ_pks = core::parse_pubkey_bundle(&succ_text)?;
+    let ed = succ_pks.ed448_pk.as_ref().ok_or("successor bundle missing ed448_pk")?;
+    let slh = succ_pks.slh_dsa_128s_pk.as_ref().ok_or("successor bundle missing slh_dsa_128s_pk")?;
+    let succ_fp = core::release_root_fingerprint(ed, slh);
+    let seed = load_seed_interactive(key, passphrase_file)?;
+    let (red_pk, _) = core::ed448_keypair_from(&seed)?;
+    let (rslh_pk, _) = core::slh128s_keypair_from(&seed)?;
+    let root_fp = core::release_root_fingerprint(&red_pk, &rslh_pk);
+    let doc = core::ReleaseContinuity {
+        root_key_fingerprint: root_fp,
+        successor_key_fingerprint: succ_fp.clone(),
+        declared_at_utc: declared_at.map(str::to_string).unwrap_or_else(now_z),
+        note: note.to_string(),
+    };
+    let json = core::release_continuity_to_json(&doc);
+    let mut rng = rand::thread_rng();
+    let proof = core::sign_release_continuity(json.as_bytes(), &seed, &mut rng)?;
+    fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    let proof_path = default_proof_path(out);
+    fs::write(&proof_path, &proof).map_err(|e| format!("cannot write {}: {e}", proof_path.display()))?;
+    println!("continuity precommitment declared");
+    println!("  successor: {succ_fp}");
+    println!("  publish byte-exact alongside RELEASE-KEYS.md — an unprecommitted");
+    println!("  successor announcement is the signature of compromise, not rotation.");
+    Ok(())
+}
+
+fn cmd_continuity_verify(document: &Path, proof: Option<PathBuf>, pubkey: &Path) -> Result<(), String> {
+    let bytes = fs::read(document).map_err(|e| format!("cannot read document: {e}"))?;
+    let proof_path = proof.unwrap_or_else(|| default_proof_path(document));
+    let proof_text = fs::read_to_string(&proof_path)
+        .map_err(|e| format!("cannot read proof {}: {e}", proof_path.display()))?;
+    let bundle_text = fs::read_to_string(pubkey)
+        .map_err(|e| format!("cannot read root pubkey bundle: {e}"))?;
+    let pks = core::parse_pubkey_bundle(&bundle_text)?;
+    let c = core::verify_release_continuity(&bytes, &proof_text, &pks)?;
+    println!("OK");
+    println!("  root:      {}", c.root_key_fingerprint);
+    println!("  successor: {}", c.successor_key_fingerprint);
+    println!("  declared:  {}", c.declared_at_utc);
+    if !c.note.is_empty() {
+        println!("  note:      {}", c.note);
+    }
     Ok(())
 }
 
