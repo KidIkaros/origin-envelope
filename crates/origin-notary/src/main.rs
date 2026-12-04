@@ -8,6 +8,7 @@
 //! the subcommands below it are the primitives for unusual workflows.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -263,6 +264,22 @@ fn warn_if_legacy(key: &Path) {
     }
 }
 
+fn write_new_secret_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    file.write_all(data)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 fn cmd_keygen(out: &Path, tier: &str, passphrase_file: Option<&Path>) -> Result<(), String> {
     let tier = core::parse_tier(tier)?;
     let passphrase = if let Some(p) = passphrase_file {
@@ -285,7 +302,7 @@ fn cmd_keygen(out: &Path, tier: &str, passphrase_file: Option<&Path>) -> Result<
         return Err(format!("refusing to overwrite existing key: {}", out.display()));
     }
     let blob = core::new_key_blob(tier, &passphrase)?;
-    fs::write(out, &blob).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    write_new_secret_file(out, &blob)?;
     println!(
         "encrypted key written → {} ({} bytes, Argon2id {:?} tier)",
         out.display(),
@@ -592,4 +609,31 @@ fn cmd_anchor(checkpoint: &Path) -> Result<(), String> {
     let blake = v["root_blake3"].as_str().ok_or("checkpoint missing root_blake3")?;
     println!("origin-notary root: sha3:{sha3} blake3:{blake}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_new_secret_file;
+    use std::fs;
+
+    #[test]
+    fn test_write_new_secret_file_uses_0600_and_refuses_overwrite() {
+        let path = std::env::temp_dir().join(format!(
+            "origin-notary-secret-write-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_new_secret_file(&path, b"secret").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(write_new_secret_file(&path, b"overwrite").is_err());
+        let _ = fs::remove_file(path);
+    }
 }
