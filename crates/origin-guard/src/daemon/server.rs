@@ -25,9 +25,7 @@ use super::protocol::{
     DaemonReq, DaemonResp, PendingApproval, PingInfo, ProxyRouteMeta, SecretMetadata,
     StartedProxySession, StoppedProxySession, MAX_IPC_LINE_BYTES,
 };
-use super::runtime::{
-    ApprovalWaiter, DaemonRuntime, MAX_IPC_WORKERS, SOCKET_TIMEOUT,
-};
+use super::runtime::{ApprovalWaiter, DaemonRuntime, MAX_IPC_WORKERS, SOCKET_TIMEOUT};
 use crate::audit::{verify_audit_report, AuditChain, AuditVerdict, NewAuditEvent};
 use crate::grant::{
     generate_grant_id, generate_handle, mint_grant, parse_ttl_secs, GrantRoute, GuardGrantPayload,
@@ -48,7 +46,13 @@ pub fn run_daemon_loop(
     ttl_secs: u64,
     on_ready: impl FnOnce(&Path),
 ) -> Result<(), GuardError> {
-    run_daemon_loop_with_options(home, master_seed, ttl_secs, DaemonOptions::default(), on_ready)
+    run_daemon_loop_with_options(
+        home,
+        master_seed,
+        ttl_secs,
+        DaemonOptions::default(),
+        on_ready,
+    )
 }
 
 /// Run the `OACP-1` local session daemon with explicit [`DaemonOptions`].
@@ -81,7 +85,10 @@ pub fn run_daemon_loop_with_options(
     let expires_at = now.saturating_add(ttl_secs);
     let expires_boottime = now_bt.saturating_add(ttl_secs);
     let tls_config = build_tls_config()?;
-    let direct_grant_id = format!("daemon-{}", &hex::encode(blake3::hash(&now.to_le_bytes()).as_bytes())[..8]);
+    let direct_grant_id = format!(
+        "daemon-{}",
+        &hex::encode(blake3::hash(&now.to_le_bytes()).as_bytes())[..8]
+    );
 
     let id_for_ssh = UnlockedIdentity::from_seed_unchecked(master_seed);
     let state = Arc::new(Mutex::new(DaemonRuntime {
@@ -348,10 +355,7 @@ fn submit_and_wait_approval(
             meta,
             signal: Arc::clone(&signal),
         });
-        rt.record_event(
-            "approval.requested",
-            format!("[{id}] {summary}"),
-        );
+        rt.record_event("approval.requested", format!("[{id}] {summary}"));
         (id, signal)
     };
 
@@ -398,16 +402,28 @@ fn submit_and_wait_approval(
         rt.pending_approvals.retain(|w| w.meta.id != approval_id);
         match &verdict {
             Some(ApprovalDecision::AllowOnce) => {
-                rt.record_event("approval.allowed", format!("[{approval_id}] Allowed once: {summary}"));
+                rt.record_event(
+                    "approval.allowed",
+                    format!("[{approval_id}] Allowed once: {summary}"),
+                );
             }
             Some(ApprovalDecision::AllowForSecs { secs }) => {
-                rt.record_event("approval.allowed", format!("[{approval_id}] Allowed for {secs}s: {summary}"));
+                rt.record_event(
+                    "approval.allowed",
+                    format!("[{approval_id}] Allowed for {secs}s: {summary}"),
+                );
             }
             Some(ApprovalDecision::Deny) => {
-                rt.record_event("approval.denied", format!("[{approval_id}] Denied by human: {summary}"));
+                rt.record_event(
+                    "approval.denied",
+                    format!("[{approval_id}] Denied by human: {summary}"),
+                );
             }
             None => {
-                rt.record_event("approval.expired", format!("[{approval_id}] Timed out -> Deny: {summary}"));
+                rt.record_event(
+                    "approval.expired",
+                    format!("[{approval_id}] Timed out -> Deny: {summary}"),
+                );
             }
         }
     }
@@ -415,11 +431,7 @@ fn submit_and_wait_approval(
     verdict.unwrap_or(ApprovalDecision::Deny)
 }
 
-fn dispatch_req(
-    req: DaemonReq,
-    peer: PeerInfo,
-    state: &Arc<Mutex<DaemonRuntime>>,
-) -> DaemonResp {
+fn dispatch_req(req: DaemonReq, peer: PeerInfo, state: &Arc<Mutex<DaemonRuntime>>) -> DaemonResp {
     if let DaemonReq::RequestApproval {
         kind,
         scope_key,
@@ -462,7 +474,8 @@ fn dispatch_req(
 
     match req {
         DaemonReq::PresencePing => {
-            rt.last_presence_ping.store(now_unix_secs(), Ordering::Release);
+            rt.last_presence_ping
+                .store(now_unix_secs(), Ordering::Release);
             DaemonResp {
                 ok: true,
                 ..Default::default()
@@ -564,7 +577,10 @@ fn dispatch_req(
                 if let Some(cached) = rt.lookup_idempotency(ck, now) {
                     rt.record_event(
                         "http.idempotent_replay",
-                        format!("{method} {secret_name}{path} -> {} (replayed)", cached.status_code),
+                        format!(
+                            "{method} {secret_name}{path} -> {} (replayed)",
+                            cached.status_code
+                        ),
                     );
                     return DaemonResp {
                         ok: true,
@@ -690,7 +706,8 @@ fn dispatch_req(
                 Err(e) => return DaemonResp::err(e.to_string()),
             };
             let event_count = chain.events().len();
-            let redactions_total: usize = chain.events().iter().map(|e| e.response_redactions).sum();
+            let redactions_total: usize =
+                chain.events().iter().map(|e| e.response_redactions).sum();
             let report = match chain.finalize_signed(
                 fp,
                 &signing_id,
@@ -855,7 +872,8 @@ fn dispatch_req(
             if let ApprovalDecision::AllowForSecs { secs } = &decision {
                 if *secs > 0 {
                     let exp_bt = boottime_secs().saturating_add(*secs);
-                    rt.temporary_grants.insert(waiter.meta.scope_key.clone(), exp_bt);
+                    rt.temporary_grants
+                        .insert(waiter.meta.scope_key.clone(), exp_bt);
                 }
             }
             let (lock, cvar) = &*waiter.signal;
@@ -899,7 +917,107 @@ fn dispatch_req(
             agent_stats: Some(rt.list_agent_summaries()),
             ..Default::default()
         },
+        DaemonReq::ProvisionVallumKey { output, signing } => {
+            provision_vallum_key(&mut rt, &output, signing)
+        }
         DaemonReq::RequestApproval { .. } => unreachable!("handled prior to locking rt"),
+    }
+}
+
+/// ADR-0055 custody bridge. Derives the vault's deterministic Vallum seed
+/// inside daemon memory and provisions a native vallum key file by piping the
+/// seed directly into `vallum keygen --seed-stdin`. Custody discipline:
+///
+/// - the seed exists only in this process's memory and in the pipe to the
+///   child — never on disk, never in an IPC response, never in an event;
+/// - the key file is written by vallum itself, keeping `save_secret`'s
+///   permission discipline and overwrite refusal as the single enforcement
+///   point (vallum remains the sole writer of its own format);
+/// - the audit event records the public line and output path only.
+fn provision_vallum_key(rt: &mut DaemonRuntime, output: &str, signing: bool) -> DaemonResp {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if output.trim().is_empty() {
+        return DaemonResp::err("vallum key output path must not be empty");
+    }
+    let mut seed = match rt
+        .identity()
+        .derive_domain_seed(origin_identity::SubkeyDomain::Vallum)
+    {
+        Ok(s) => s,
+        Err(e) => return DaemonResp::err(format!("deriving vallum domain seed: {e}")),
+    };
+    let mut seed_hex = hex::encode(seed);
+    seed.zeroize();
+
+    let mut args = vec![
+        "keygen".to_string(),
+        "--output".to_string(),
+        output.to_string(),
+        "--seed-stdin".to_string(),
+        "--json".to_string(),
+    ];
+    if signing {
+        args.push("--signing".to_string());
+    }
+    let child = Command::new("vallum")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            seed_hex.zeroize();
+            return DaemonResp::err(format!(
+                "spawning `vallum` failed ({e}) — is the vallum binary on the daemon's PATH?"
+            ));
+        }
+    };
+    let write_result = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(seed_hex.as_bytes()));
+    seed_hex.zeroize();
+    if let Some(Err(e)) = write_result {
+        let _ = child.kill();
+        return DaemonResp::err(format!("piping seed to vallum keygen: {e}"));
+    }
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return DaemonResp::err(format!("waiting on vallum keygen: {e}")),
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return DaemonResp::err(format!(
+            "vallum keygen refused: {}",
+            stderr.lines().next().unwrap_or("unknown error")
+        ));
+    }
+    let report: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(e) => return DaemonResp::err(format!("parsing keygen report: {e}")),
+    };
+    let public_line = report["public"].as_str().unwrap_or("").to_string();
+    let suite = report["suite"].as_u64().unwrap_or(0) as u16;
+    if public_line.is_empty() {
+        return DaemonResp::err("keygen report carried no public line");
+    }
+    rt.record_event(
+        "vallum.key_provisioned",
+        format!("Provisioned deterministic vallum key (suite {suite:#06x}) at {output}"),
+    );
+    DaemonResp {
+        ok: true,
+        vallum_key: Some(crate::daemon::protocol::VallumKeyInfo {
+            output: output.to_string(),
+            public_line,
+            suite,
+            signing,
+        }),
+        ..Default::default()
     }
 }
 
@@ -1038,7 +1156,10 @@ fn start_session_inside_daemon(
     rt.sessions.insert(grant_id.clone(), proxy);
     rt.record_event(
         "proxy.started",
-        format!("Proxy '{agent_label}' ({grant_id}) active for {}s", ttl_secs),
+        format!(
+            "Proxy '{agent_label}' ({grant_id}) active for {}s",
+            ttl_secs
+        ),
     );
 
     DaemonResp {
@@ -1064,7 +1185,9 @@ impl DaemonClient {
     pub fn connect(home: &Path) -> Result<Self, GuardError> {
         let sock = socket_path(home);
         if !sock.exists() {
-            return Err(GuardError::Vault("vault is locked (no active agent.sock)".into()));
+            return Err(GuardError::Vault(
+                "vault is locked (no active agent.sock)".into(),
+            ));
         }
         let client = Self { sock };
         client.ping()?;
@@ -1079,7 +1202,11 @@ impl DaemonClient {
         self.call_with_timeout(req, SOCKET_TIMEOUT)
     }
 
-    fn call_with_timeout(&self, req: &DaemonReq, timeout: Duration) -> Result<DaemonResp, GuardError> {
+    fn call_with_timeout(
+        &self,
+        req: &DaemonReq,
+        timeout: Duration,
+    ) -> Result<DaemonResp, GuardError> {
         let mut stream = UnixStream::connect(&self.sock)
             .map_err(|e| GuardError::Vault(format!("cannot connect to session daemon: {e}")))?;
         let _ = stream.set_read_timeout(Some(timeout));
@@ -1100,7 +1227,8 @@ impl DaemonClient {
             .map_err(|e| GuardError::Vault(format!("invalid daemon response: {e}")))?;
         if !resp.ok {
             return Err(GuardError::Vault(
-                resp.error.unwrap_or_else(|| "daemon refused request".into()),
+                resp.error
+                    .unwrap_or_else(|| "daemon refused request".into()),
             ));
         }
         Ok(resp)
@@ -1128,6 +1256,22 @@ impl DaemonClient {
         self.call(&DaemonReq::Account)?
             .account
             .ok_or_else(|| GuardError::Vault("missing account payload".into()))
+    }
+
+    /// ADR-0055: ask the daemon to provision a deterministic vallum key file.
+    /// The seed never leaves daemon memory except through the pipe into
+    /// `vallum keygen`; the caller receives only the public line and metadata.
+    pub fn provision_vallum_key(
+        &self,
+        output: &str,
+        signing: bool,
+    ) -> Result<crate::daemon::protocol::VallumKeyInfo, GuardError> {
+        self.call(&DaemonReq::ProvisionVallumKey {
+            output: output.to_string(),
+            signing,
+        })?
+        .vallum_key
+        .ok_or_else(|| GuardError::Vault("missing vallum key info".into()))
     }
 
     pub fn list_secrets(&self) -> Result<Vec<SecretMetadata>, GuardError> {
@@ -1313,5 +1457,14 @@ impl DaemonClient {
 
 // Re-export verify_audit_report import satisfaction cleanly when compiled without warnings.
 #[allow(dead_code)]
-fn _keep_audit_link(_: fn(&crate::audit::SignedAuditReport, &origin_envelope::SealedSenderKeys) -> Result<crate::audit::VerifiedAuditReport, GuardError>) {}
-const _: fn(&crate::audit::SignedAuditReport, &origin_envelope::SealedSenderKeys) -> Result<crate::audit::VerifiedAuditReport, GuardError> = verify_audit_report;
+fn _keep_audit_link(
+    _: fn(
+        &crate::audit::SignedAuditReport,
+        &origin_envelope::SealedSenderKeys,
+    ) -> Result<crate::audit::VerifiedAuditReport, GuardError>,
+) {
+}
+const _: fn(
+    &crate::audit::SignedAuditReport,
+    &origin_envelope::SealedSenderKeys,
+) -> Result<crate::audit::VerifiedAuditReport, GuardError> = verify_audit_report;

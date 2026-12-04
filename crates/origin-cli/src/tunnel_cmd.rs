@@ -1,72 +1,56 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `origin tunnel` bridge commands deriving domain-isolated (`SubkeyDomain::Vallum`)
-//! Suite `0x0004` (`X25519 + sntrup761 + HQC-128`) peer bundles for Vallum tunnels.
+//! `origin tunnel` — provision native Vallum peer keys from the vault's
+//! deterministic `SubkeyDomain::Vallum` seed (ADR-0055 custody bridge).
+//!
+//! The derivation happens inside the running Origin Guard daemon: the seed
+//! never touches disk, never crosses the IPC boundary, and is piped directly
+//! into `vallum keygen --seed-stdin`, so vallum remains the sole writer of its
+//! own key-file format. This command is the human operator's provisioning
+//! entry point — the output is a real vallum key file plus the public peer
+//! line enrolment consumes.
 
 use std::path::Path;
 
-use base64::Engine as _;
-use origin_envelope::RecipientPublicKey;
-use origin_identity::SubkeyDomain;
-use serde::Serialize;
+use origin_guard::daemon::DaemonClient;
 
-use crate::bundle::{unlock_home_identity, CliError};
+use crate::bundle::CliError;
+use origin_identity_fs::default_home_dir;
 
-#[derive(Serialize)]
-struct VallumPeerBundle {
-    format: &'static str,
-    domain: String,
-    suite: &'static str,
-    suite_hex: &'static str,
-    fingerprint_hex: String,
-    oip1_service_hash: String,
-    key_id_hex: String,
-    kem_pk_b64: String,
-    ed25519_pk_b64: String,
-    falcon1024_pk_b64: String,
-}
-
-/// Derive a deterministic Suite `0x0004` peer identity bundle for `vallum`.
-pub fn cmd_tunnel_keygen(json_out: bool, passphrase_file: Option<&Path>) -> Result<(), CliError> {
-    let id = unlock_home_identity(passphrase_file)?;
-    let fp_hex = hex::encode(id.fingerprint());
-    let acct = id.derive_account()?;
-    let oip1_service_hash = acct.service_hash_hex();
-    let kem = id.derive_kem_keys(SubkeyDomain::Vallum)?;
-    let sig = id.derive_signing_keys(SubkeyDomain::Vallum)?;
-
-    let recip = RecipientPublicKey::X25519NtruHqc(kem.suite_0004_pk.clone());
-    let key_id_hex = hex::encode(recip.key_id());
-
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let kem_bytes = recip.to_wire_bytes();
-    let bundle = VallumPeerBundle {
-        format: "origin-vallum-peer-v1",
-        domain: SubkeyDomain::Vallum.as_label(),
-        suite: "x25519+sntrup761+hqc-128",
-        suite_hex: "0x0004",
-        fingerprint_hex: fp_hex.clone(),
-        oip1_service_hash,
-        key_id_hex: key_id_hex.clone(),
-        kem_pk_b64: b64.encode(&kem_bytes),
-        ed25519_pk_b64: b64.encode(sig.hybrid.ed25519_pk().to_bytes()),
-        falcon1024_pk_b64: b64.encode(sig.hybrid.falcon1024_pk().as_bytes()),
-    };
+/// Provision a deterministic vallum peer key through the daemon's custody
+/// pipeline (ADR-0055). Requires an unlocked daemon session.
+pub fn cmd_tunnel_keygen(output: &Path, signing: bool, json_out: bool) -> Result<(), CliError> {
+    let home = default_home_dir()?;
+    let client = DaemonClient::connect(&home).map_err(|_| {
+        CliError::err(
+            "vault session is locked — unlock in Origin Shield or run `origin unlock` first"
+                .to_string(),
+        )
+    })?;
+    let info = client
+        .provision_vallum_key(&output.display().to_string(), signing)
+        .map_err(|e| CliError::err(format!("provisioning vallum key: {e}")))?;
 
     if json_out {
         println!(
             "{}",
-            serde_json::to_string_pretty(&bundle).map_err(|e| CliError::err(e.to_string()))?
+            serde_json::to_string_pretty(&serde_json::json!({
+                "format": "origin-vallum-peer-v2",
+                "output": info.output,
+                "public_line": info.public_line,
+                "suite": info.suite,
+                "signing": info.signing,
+                "custody": "daemon-derived deterministic seed (ADR-0055); key file written by vallum itself",
+            }))
+            .map_err(|e| CliError::err(e.to_string()))?
         );
     } else {
-        println!("Origin Tunnel Peer Identity ({}):", bundle.format);
-        println!("  domain:       {}", bundle.domain);
-        println!("  suite:        {} ({})", bundle.suite, bundle.suite_hex);
-        println!("  fingerprint:  {}", bundle.fingerprint_hex);
-        println!("  oip1_account: {}", bundle.oip1_service_hash);
-        println!("  key_id:       {}", bundle.key_id_hex);
-        println!("  kem_pk_bytes: {}", kem_bytes.len());
-        println!("  peer_line:    vallum-pq:0x0004:{}:{}", bundle.key_id_hex, bundle.kem_pk_b64);
+        println!("Vallum peer key provisioned (deterministic vault custody, ADR-0055):");
+        println!("  key file:  {}", info.output);
+        println!("  suite:     {:#06x}", info.suite);
+        println!("  public:    {}", info.public_line);
+        println!();
+        println!("Enrol with:  vallum join <ticket> --key {}", info.output);
     }
     Ok(())
 }

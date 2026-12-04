@@ -17,7 +17,7 @@ pub use protocol::{
     compute_human_approval_mac, socket_path, AccountInfo, AgentTelemetryEvent,
     AgentTelemetrySummary, ApprovalDecision, BrokerHttpResponse, DaemonEvent, DaemonOptions,
     PendingApproval, PingInfo, ProxyRouteMeta, SecretMetadata, StartedProxySession,
-    StoppedProxySession, DAEMON_SOCKET_NAME,
+    StoppedProxySession, VallumKeyInfo, DAEMON_SOCKET_NAME,
 };
 
 #[cfg(unix)]
@@ -25,9 +25,9 @@ pub use server::{run_daemon_loop, run_daemon_loop_with_options, DaemonClient};
 
 #[cfg(not(unix))]
 mod stub {
-    use std::path::Path;
     use super::protocol::DaemonOptions;
     use crate::GuardError;
+    use std::path::Path;
 
     pub fn run_daemon_loop(
         _home: &Path,
@@ -56,7 +56,9 @@ mod stub {
     pub struct DaemonClient;
     impl DaemonClient {
         pub fn connect(_home: &Path) -> Result<Self, GuardError> {
-            Err(GuardError::Vault("session daemon unsupported on non-Unix".into()))
+            Err(GuardError::Vault(
+                "session daemon unsupported on non-Unix".into(),
+            ))
         }
         pub fn is_unlocked(_home: &Path) -> bool {
             false
@@ -64,7 +66,10 @@ mod stub {
         pub fn presence_ping(&self) -> Result<(), GuardError> {
             Ok(())
         }
-        pub fn record_agent_telemetry(&self, _ev: &AgentTelemetryEvent<'_>) -> Result<(), GuardError> {
+        pub fn record_agent_telemetry(
+            &self,
+            _ev: &AgentTelemetryEvent<'_>,
+        ) -> Result<(), GuardError> {
             Ok(())
         }
         pub fn list_agent_stats(&self) -> Result<Vec<AgentTelemetrySummary>, GuardError> {
@@ -72,7 +77,6 @@ mod stub {
         }
     }
 }
-
 
 #[cfg(not(unix))]
 pub use stub::{run_daemon_loop, run_daemon_loop_with_options, DaemonClient};

@@ -303,7 +303,7 @@ enum Cmd {
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
     },
-    /// Sovereign PQ tunnel identity & configuration helpers (Suite 0x0004 / Vallum).
+    /// Vallum tunnel key provisioning (ADR-0055 deterministic vault custody).
     Tunnel {
         #[command(subcommand)]
         action: TunnelCmd,
@@ -554,14 +554,18 @@ enum ContactsCmd {
 
 #[derive(Subcommand)]
 enum TunnelCmd {
-    /// Derive deterministic `SubkeyDomain::Vallum` Suite `0x0004` peer keys for `vallum`.
+    /// Provision a native vallum peer key from the vault's deterministic
+    /// `SubkeyDomain::Vallum` seed (ADR-0055) through the running daemon.
     Keygen {
-        /// Emit machine-readable JSON bundle.
+        /// Where vallum writes the private key file (0600, never overwrites).
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+        /// Also derive the signing identity (P3).
+        #[arg(long)]
+        signing: bool,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
-        /// Passphrase file for non-interactive unlock.
-        #[arg(long)]
-        passphrase_file: Option<PathBuf>,
     },
 }
 
@@ -986,23 +990,13 @@ fn main() {
                 total,
                 out_dir,
                 passphrase_file,
-            } => commands::cmd_shard_export(
-                threshold,
-                total,
-                &out_dir,
-                passphrase_file.as_deref(),
-            ),
+            } => commands::cmd_shard_export(threshold, total, &out_dir, passphrase_file.as_deref()),
             ShardCmd::Recover {
                 shards,
                 tier,
                 force,
                 passphrase_file,
-            } => commands::cmd_shard_recover(
-                &shards,
-                &tier,
-                force,
-                passphrase_file.as_deref(),
-            ),
+            } => commands::cmd_shard_recover(&shards, &tier, force, passphrase_file.as_deref()),
         },
         Cmd::Notary { action } => match action {
             NotaryCmd::Notarize {
@@ -1041,11 +1035,7 @@ fn main() {
                 receipt,
                 pubkey,
                 file,
-            } => commands::cmd_notary_verify_proof(
-                &receipt,
-                pubkey.as_deref(),
-                file.as_deref(),
-            ),
+            } => commands::cmd_notary_verify_proof(&receipt, pubkey.as_deref(), file.as_deref()),
             NotaryCmd::Anchor { checkpoint } => commands::cmd_notary_anchor(&checkpoint),
         },
         Cmd::Guard { action } => match action {
@@ -1285,9 +1275,10 @@ fn main() {
         } => session_cmd::cmd_shield(port, human_controls, passphrase_file.as_deref()),
         Cmd::Tunnel { action } => match action {
             TunnelCmd::Keygen {
+                output,
+                signing,
                 json,
-                passphrase_file,
-            } => tunnel_cmd::cmd_tunnel_keygen(json, passphrase_file.as_deref()),
+            } => tunnel_cmd::cmd_tunnel_keygen(&output, signing, json),
         },
         Cmd::Pass { action } => match action {
             PassCmd::Add {

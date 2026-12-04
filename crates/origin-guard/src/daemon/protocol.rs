@@ -285,6 +285,27 @@ pub(super) enum DaemonReq {
         detail: String,
     },
     ListAgentStats,
+    /// ADR-0055 custody bridge: derive the vault's `SubkeyDomain::Vallum` seed
+    /// inside daemon memory and provision a native vallum key file by piping
+    /// the seed straight into `vallum keygen --seed-stdin`. The seed never
+    /// touches disk, never crosses the IPC boundary, and is zeroized in the
+    /// daemon immediately after the pipe closes.
+    ProvisionVallumKey {
+        output: String,
+        #[serde(default)]
+        signing: bool,
+    },
+}
+
+/// Public, non-secret result of a vallum key provisioning: everything an agent
+/// may legitimately see. The seed and the key file contents are never part of
+/// this structure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VallumKeyInfo {
+    pub output: String,
+    pub public_line: String,
+    pub suite: u16,
+    pub signing: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -313,6 +334,8 @@ pub(super) struct DaemonResp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) events: Option<Vec<DaemonEvent>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) vallum_key: Option<VallumKeyInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) approvals: Option<Vec<PendingApproval>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) approval_decision: Option<ApprovalDecision>,
@@ -330,3 +353,48 @@ impl DaemonResp {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provision_vallum_key_round_trips_through_the_wire_shape() {
+        // ADR-0055: the request carries only the output path and the signing
+        // flag — never seed material — and the response carries only public
+        // metadata. This test pins that contract so a future edit cannot
+        // smuggle key bytes across the IPC boundary unnoticed.
+        let req = DaemonReq::ProvisionVallumKey {
+            output: "/tmp/peer.key".to_string(),
+            signing: true,
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert!(
+            !encoded.contains("seed"),
+            "no seed field on the wire: {encoded}"
+        );
+        let decoded: DaemonReq = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            DaemonReq::ProvisionVallumKey { output, signing } => {
+                assert_eq!(output, "/tmp/peer.key");
+                assert!(signing);
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        let resp = DaemonResp {
+            ok: true,
+            vallum_key: Some(VallumKeyInfo {
+                output: "/tmp/peer.key".to_string(),
+                public_line: "vallum1:0006:AAAA:-".to_string(),
+                suite: 6,
+                signing: true,
+            }),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&resp).unwrap();
+        let decoded: DaemonResp = serde_json::from_str(&encoded).unwrap();
+        let info = decoded.vallum_key.unwrap();
+        assert_eq!(info.suite, 6);
+        assert!(info.public_line.starts_with("vallum1:0006:"));
+    }
+}
