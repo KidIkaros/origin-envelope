@@ -90,6 +90,12 @@ struct VerifyBody {
     proof_path: Option<String>,
     #[serde(default)]
     files_dir: Option<String>,
+    #[serde(default)]
+    grant_path: Option<String>,
+    #[serde(default)]
+    op_pubkey_path: Option<String>,
+    #[serde(default)]
+    revocation_paths: Vec<String>,
 }
 
 pub(crate) fn handle_status(stream: &mut TcpStream, runtime: &Arc<ShieldRuntime>) {
@@ -277,7 +283,47 @@ pub(crate) fn handle_verify(stream: &mut TcpStream, req: &ParsedHttpReq, runtime
         let pubkey_text = fs::read_to_string(pubkey_path(runtime))
             .map_err(|e| format!("cannot read public bundle: {e}"))?;
         let pks = notary_core::parse_pubkey_bundle(&pubkey_text)?;
-        let verdict = notary_core::verify_release_manifest(&bytes, &proof_text, &pks)?;
+        let mut chain_info = Value::Null;
+        let verdict = if let Some(gp) = payload.grant_path.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            let gp = crate::safe_external_path(gp, "grant_path").map_err(|(_, m)| m)?;
+            let op = payload.op_pubkey_path.as_deref().map(str::trim).filter(|x| !x.is_empty())
+                .ok_or("chain verification requires op_pubkey_path")?;
+            let op = crate::safe_external_path(op, "op_pubkey_path").map_err(|(_, m)| m)?;
+            let grant_bytes = fs::read(&gp).map_err(|e| format!("cannot read grant: {e}"))?;
+            let gs = gp.as_os_str().to_string_lossy();
+            let gproof_path = match gs.strip_suffix(".json") {
+                Some(stem) => PathBuf::from(format!("{stem}.osig")),
+                None => PathBuf::from(format!("{gs}.osig")),
+            };
+            let grant_proof = fs::read_to_string(&gproof_path)
+                .map_err(|e| format!("cannot read grant proof: {e}"))?;
+            let op_text = fs::read_to_string(&op).map_err(|e| format!("cannot read operational pubkey: {e}"))?;
+            let op_pks = notary_core::parse_pubkey_bundle(&op_text)?;
+            let mut revs = Vec::new();
+            for r in &payload.revocation_paths {
+                let rp = crate::safe_external_path(r.trim(), "revocation_paths").map_err(|(_, m)| m)?;
+                let rb = fs::read(&rp).map_err(|e| format!("cannot read revocation: {e}"))?;
+                let rs = rp.as_os_str().to_string_lossy();
+                let rproof_path = match rs.strip_suffix(".json") {
+                    Some(stem) => PathBuf::from(format!("{stem}.osig")),
+                    None => PathBuf::from(format!("{rs}.osig")),
+                };
+                let rt = fs::read_to_string(&rproof_path).map_err(|e| format!("cannot read revocation proof: {e}"))?;
+                revs.push((rb, rt));
+            }
+            let rev_refs: Vec<(&[u8], &str)> = revs.iter().map(|(b, t)| (b.as_slice(), t.as_str())).collect();
+            let cv = notary_core::verify_release_chain(
+                &bytes, &proof_text, &op_pks, &grant_bytes, &grant_proof, &pks, &rev_refs,
+            )?;
+            chain_info = json!({
+                "grant_id": cv.grant_id,
+                "operational_key_fingerprint": cv.operational_key_fingerprint,
+                "grant_expires_at_utc": cv.grant_expires_at_utc,
+            });
+            cv.release
+        } else {
+            notary_core::verify_release_manifest(&bytes, &proof_text, &pks)?
+        };
 
         let mut artifacts = Vec::new();
         let mut drifted = 0u32;
@@ -309,6 +355,7 @@ pub(crate) fn handle_verify(stream: &mut TcpStream, req: &ParsedHttpReq, runtime
         }
         Ok(json!({
             "ok": drifted == 0 && missing == 0,
+            "chain": chain_info,
             "legs": verdict.legs,
             "project": verdict.project,
             "version": verdict.version,
@@ -319,6 +366,119 @@ pub(crate) fn handle_verify(stream: &mut TcpStream, req: &ParsedHttpReq, runtime
             "artifacts": artifacts,
             "drifted": drifted,
             "missing": missing,
+        }))
+    })();
+    match res {
+        Ok(v) => write_json_resp(stream, 200, "OK", &v),
+        Err(e) => write_json_resp(stream, 400, "Bad Request", &json!({ "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct GrantIssueBody {
+    passphrase: String,
+    project: String,
+    op_pubkey_path: String,
+    not_before: String,
+    expires: String,
+}
+
+#[derive(Deserialize)]
+struct GrantVerifyBody {
+    grant_path: String,
+}
+
+fn now_z() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn fingerprint_from_seed(seed: &[u8; 32]) -> Result<String, String> {
+    let (ed_pk, _) = notary_core::ed448_keypair_from(seed)?;
+    let (slh_pk, _) = notary_core::slh128s_keypair_from(seed)?;
+    Ok(notary_core::release_root_fingerprint(&ed_pk, &slh_pk))
+}
+
+/// Root ceremony: issue a grant delegating release authority to an
+/// operational key. Presence-gated — this is root-key use.
+pub(crate) fn handle_grant_issue(stream: &mut TcpStream, req: &ParsedHttpReq, runtime: &Arc<ShieldRuntime>) {
+    let Ok(payload) = serde_json::from_slice::<GrantIssueBody>(&req.body) else {
+        write_json_resp(stream, 400, "Bad Request", &json!({ "error": "invalid JSON body" }));
+        return;
+    };
+    let op_path = match crate::safe_external_path(payload.op_pubkey_path.trim(), "op_pubkey_path") {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            write_json_resp(stream, code, http_reason(code), &json!({ "error": msg }));
+            return;
+        }
+    };
+    let pw = Zeroizing::new(payload.passphrase);
+    let res = (|| -> Result<Value, String> {
+        let bundle = fs::read_to_string(&op_path).map_err(|e| format!("cannot read operational pubkey: {e}"))?;
+        let op_pks = notary_core::parse_pubkey_bundle(&bundle)?;
+        let ed = op_pks.ed448_pk.as_ref().ok_or("op bundle missing ed448_pk")?;
+        let slh = op_pks.slh_dsa_128s_pk.as_ref().ok_or("op bundle missing slh_dsa_128s_pk")?;
+        let op_fp = notary_core::release_root_fingerprint(ed, slh);
+        let seed = Zeroizing::new(notary_core::load_seed(&blob_path(runtime), Some(&pw))?);
+        let root_fp = fingerprint_from_seed(&seed)?;
+        let issued = now_z();
+        let grant = notary_core::build_release_grant(
+            &payload.project, &root_fp, &op_fp, &issued, &payload.not_before, &payload.expires,
+        )?;
+        let json = notary_core::release_grant_to_json(&grant)?;
+        let mut rng = rand::thread_rng();
+        let proof = notary_core::sign_release_grant(json.as_bytes(), &seed, &mut rng)?;
+        let dir = release_dir(runtime);
+        let gid_short = &grant.grant_id[..16];
+        let gpath = dir.join(format!("grant-{gid_short}.json"));
+        fs::write(&gpath, &json).map_err(|e| format!("cannot write grant: {e}"))?;
+        let ppath = dir.join(format!("grant-{gid_short}.osig"));
+        fs::write(&ppath, &proof).map_err(|e| format!("cannot write proof: {e}"))?;
+        Ok(json!({
+            "grant_id": grant.grant_id,
+            "operational_key_fingerprint": op_fp,
+            "grant_path": gpath.display().to_string(),
+            "proof_path": ppath.display().to_string(),
+            "window": format!("{} .. {}", payload.not_before, payload.expires),
+        }))
+    })();
+    match res {
+        Ok(v) => write_json_resp(stream, 200, "OK", &v),
+        Err(e) => write_json_resp(stream, 400, "Bad Request", &json!({ "error": e })),
+    }
+}
+
+/// Verify a grant against the local root public bundle — no secrets needed.
+pub(crate) fn handle_grant_verify(stream: &mut TcpStream, req: &ParsedHttpReq, runtime: &Arc<ShieldRuntime>) {
+    let Ok(payload) = serde_json::from_slice::<GrantVerifyBody>(&req.body) else {
+        write_json_resp(stream, 400, "Bad Request", &json!({ "error": "invalid JSON body" }));
+        return;
+    };
+    let grant_path = match crate::safe_external_path(payload.grant_path.trim(), "grant_path") {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            write_json_resp(stream, code, http_reason(code), &json!({ "error": msg }));
+            return;
+        }
+    };
+    let res = (|| -> Result<Value, String> {
+        let bytes = fs::read(&grant_path).map_err(|e| format!("cannot read grant: {e}"))?;
+        let s = grant_path.as_os_str().to_string_lossy();
+        let proof_path = match s.strip_suffix(".json") {
+            Some(stem) => PathBuf::from(format!("{stem}.osig")),
+            None => PathBuf::from(format!("{s}.osig")),
+        };
+        let proof = fs::read_to_string(&proof_path).map_err(|e| format!("cannot read proof: {e}"))?;
+        let pubkey_text = fs::read_to_string(pubkey_path(runtime))
+            .map_err(|e| format!("cannot read public bundle: {e}"))?;
+        let pks = notary_core::parse_pubkey_bundle(&pubkey_text)?;
+        let g = notary_core::verify_release_grant(&bytes, &proof, &pks)?;
+        Ok(json!({
+            "ok": true,
+            "grant_id": g.grant_id,
+            "project": g.project,
+            "operational_key_fingerprint": g.operational_key_fingerprint,
+            "window": format!("{} .. {}", g.not_before_utc, g.expires_at_utc),
         }))
     })();
     match res {
