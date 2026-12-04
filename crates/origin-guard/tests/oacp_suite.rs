@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use origin_guard::audit::SignedAuditReport;
-use origin_guard::daemon::{run_daemon_loop, socket_path, DaemonClient};
+use origin_guard::daemon::{DaemonClient, run_daemon_loop, socket_path};
 use origin_guard::grant::verify_grant_offline;
-use origin_guard::hook::{evaluate_hook_json, HookDecision};
+use origin_guard::hook::{HookDecision, evaluate_hook_json};
 use origin_guard::mcp::{run_native_mcp_server, scrub_mcp_stream};
 use origin_guard::vault::SecretStore;
-use origin_guard::{now_unix_secs, REDACTED_MARKER};
+use origin_guard::{REDACTED_MARKER, now_unix_secs};
 use origin_identity::{SubkeyDomain, UnlockedIdentity};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -181,8 +181,11 @@ fn daemon_unlock_proxy_http_and_lock_lifecycle() {
 #[test]
 fn native_mcp_server_and_stream_scrubbing() {
     let tmp = TempHome::new("mcp");
-    fs::write(tmp.path.join(".env"), "ANTHROPIC_API_KEY=sk-ant-api03-MCPLEAK1234567890\n")
-        .unwrap();
+    fs::write(
+        tmp.path.join(".env"),
+        "ANTHROPIC_API_KEY=sk-ant-api03-MCPLEAK1234567890\n",
+    )
+    .unwrap();
 
     let reqs = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
@@ -210,11 +213,20 @@ fn native_mcp_server_and_stream_scrubbing() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["id"], 1);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "origin-guard");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
-    assert!(lines[2]["result"]["content"][0]["text"]
-        .as_str()
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    let tool_names: Vec<&str> = lines[1]["result"]["tools"]
+        .as_array()
         .unwrap()
-        .contains("\"unlocked\": false"));
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"origin_vallum_status"));
+    assert!(
+        lines[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"unlocked\": false")
+    );
     let scan_out = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(scan_out.contains("ORIGIN-AG-001"), "scan_out: {scan_out}");
     assert!(!scan_out.contains("MCPLEAK1234567890"));
@@ -224,10 +236,17 @@ fn native_mcp_server_and_stream_scrubbing() {
     let s2 = Zeroizing::new("ghp_stream_secret_BBB".to_string());
     let raw_stream = format!("msg:{} and {} done", s1.as_str(), s2.as_str());
     let mut scrubbed_out = Vec::new();
-    let count = scrub_mcp_stream(Cursor::new(raw_stream.as_bytes()), &mut scrubbed_out, &[s1, s2]);
+    let count = scrub_mcp_stream(
+        Cursor::new(raw_stream.as_bytes()),
+        &mut scrubbed_out,
+        &[s1, s2],
+    );
     assert_eq!(count, 2);
     let final_str = String::from_utf8(scrubbed_out).unwrap();
-    assert_eq!(final_str, format!("msg:{REDACTED_MARKER} and {REDACTED_MARKER} done"));
+    assert_eq!(
+        final_str,
+        format!("msg:{REDACTED_MARKER} and {REDACTED_MARKER} done")
+    );
 }
 
 #[test]
@@ -282,15 +301,21 @@ fn hook_blocks_sensitive_files_and_exfiltration_and_allows_safe_ops() {
 
     // 5. Safe code/test/loopback ops allowed
     assert_eq!(
-        evaluate_hook_json(r#"{"tool_name":"Read","tool_input":{"file_path":"/repo/.env.example"}}"#),
+        evaluate_hook_json(
+            r#"{"tool_name":"Read","tool_input":{"file_path":"/repo/.env.example"}}"#
+        ),
         HookDecision::Allow
     );
     assert_eq!(
-        evaluate_hook_json(r#"{"tool_name":"Bash","tool_input":{"command":"curl -H 'x-api-key: org_guard_abc123' http://127.0.0.1:41234/anthropic/v1/messages"}}"#),
+        evaluate_hook_json(
+            r#"{"tool_name":"Bash","tool_input":{"command":"curl -H 'x-api-key: org_guard_abc123' http://127.0.0.1:41234/anthropic/v1/messages"}}"#
+        ),
         HookDecision::Allow
     );
     assert_eq!(
-        evaluate_hook_json(r#"{"tool_name":"Bash","tool_input":{"command":"cargo test --release"}}"#),
+        evaluate_hook_json(
+            r#"{"tool_name":"Bash","tool_input":{"command":"cargo test --release"}}"#
+        ),
         HookDecision::Allow
     );
 }
@@ -348,10 +373,12 @@ fn mcp_memory_propose_quarantine_and_secret_refusal() {
     assert_eq!(err_json["status"], "error");
     assert_eq!(err_json["error_type"], "secret_smuggling_refused");
     assert_eq!(err_json["retryable"], false);
-    assert!(err_json["message"]
-        .as_str()
-        .unwrap()
-        .contains("secret smuggling refused"));
+    assert!(
+        err_json["message"]
+            .as_str()
+            .unwrap()
+            .contains("secret smuggling refused")
+    );
 
     // 3. Default query hides quarantined proposal
     assert_eq!(lines[2]["result"]["isError"], false);
@@ -390,8 +417,8 @@ fn ssh_agent_serves_deterministic_ed25519_key_and_signs() {
 
     use origin_crypto_sdk::signing::classical::Ed25519Signer;
     use origin_guard::ssh_agent::{
-        push_ssh_string, read_agent_frame, write_agent_frame, RunningSshAgent, SshIdentityKey,
-        SSH_AGENTC_SIGN_REQUEST, SSH_AGENT_FAILURE, SSH_AGENT_SIGN_RESPONSE,
+        RunningSshAgent, SSH_AGENT_FAILURE, SSH_AGENT_SIGN_RESPONSE, SSH_AGENTC_SIGN_REQUEST,
+        SshIdentityKey, push_ssh_string, read_agent_frame, write_agent_frame,
     };
 
     let tmp = TempHome::new("ssh-agent");
@@ -473,10 +500,10 @@ fn daemon_hwm_blocks_rollback_and_unified_ssh_approval_mac_flow() {
     use std::os::unix::net::UnixStream;
 
     use origin_crypto_sdk::signing::classical::Ed25519Signer;
-    use origin_guard::daemon::{compute_human_approval_mac, ApprovalDecision};
+    use origin_guard::daemon::{ApprovalDecision, compute_human_approval_mac};
     use origin_guard::ssh_agent::{
-        push_ssh_string, read_agent_frame, write_agent_frame, SshIdentityKey,
-        SSH_AGENTC_SIGN_REQUEST, SSH_AGENT_SIGN_RESPONSE, SSH_AGENT_SOCKET_NAME,
+        SSH_AGENT_SIGN_RESPONSE, SSH_AGENT_SOCKET_NAME, SSH_AGENTC_SIGN_REQUEST, SshIdentityKey,
+        push_ssh_string, read_agent_frame, write_agent_frame,
     };
 
     let tmp = TempHome::new("unified-ssh-hwm");

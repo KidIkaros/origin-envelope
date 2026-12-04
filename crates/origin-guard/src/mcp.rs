@@ -13,17 +13,17 @@ use std::time::Instant;
 
 use base64::Engine as _;
 use origin_app::bundle::PublicIdentityBundle as AppPublicBundle;
-use origin_envelope::{inspect, SUITE_SLH_DSA_128S};
+use origin_envelope::{SUITE_SLH_DSA_128S, inspect};
 use origin_memory::{EvidenceKind, TrustLevel};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::audit::{verify_audit_report, SignedAuditReport};
+use crate::audit::{SignedAuditReport, verify_audit_report};
 use crate::daemon::{AgentTelemetryEvent, DaemonClient};
-use crate::grant::{verify_grant_offline, SignedGrant};
+use crate::grant::{SignedGrant, verify_grant_offline};
 use crate::hygiene::scan_workspace;
 use crate::proxy::SecretScrubber;
-use crate::{now_unix_secs, GuardError};
+use crate::{GuardError, now_unix_secs};
 
 #[derive(Debug, Clone)]
 struct McpSession {
@@ -95,10 +95,7 @@ fn percent_encode_component(s: &str) -> String {
     out
 }
 
-fn append_query_params(
-    path: &str,
-    query: Option<&serde_json::Map<String, Value>>,
-) -> String {
+fn append_query_params(path: &str, query: Option<&serde_json::Map<String, Value>>) -> String {
     let Some(map) = query else {
         return path.to_string();
     };
@@ -113,7 +110,11 @@ fn append_query_params(
 
     let mut out = path.to_string();
     for (idx, (k, v)) in pairs.into_iter().enumerate() {
-        let sep = if idx == 0 && !path.contains('?') { '?' } else { '&' };
+        let sep = if idx == 0 && !path.contains('?') {
+            '?'
+        } else {
+            '&'
+        };
         out.push(sep);
         out.push_str(&percent_encode_component(k));
         out.push('=');
@@ -278,8 +279,14 @@ fn report_tool_telemetry(
         .as_ref()
         .and_then(|v| v.get("summary").or_else(|| v.get("message")))
         .and_then(Value::as_str)
-        .unwrap_or(if is_err { "tool call failed" } else { "completed" });
-    emit_agent_telemetry(home, session, tool_name, outcome, elapsed_ms, redactions, detail);
+        .unwrap_or(if is_err {
+            "tool call failed"
+        } else {
+            "completed"
+        });
+    emit_agent_telemetry(
+        home, session, tool_name, outcome, elapsed_ms, redactions, detail,
+    );
 }
 
 fn write_json_line(out: &mut impl Write, v: &Value) -> Result<(), GuardError> {
@@ -289,6 +296,161 @@ fn write_json_line(out: &mut impl Write, v: &Value) -> Result<(), GuardError> {
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(())
+}
+
+/// Best-effort unprivileged Vallum tunnel visibility (Track-1 operations
+/// bridge). Everything here is what a plain user can honestly see: the binary,
+/// kernel interface state, and ICMP reachability. The running daemon's control
+/// socket is root-owned by design, so peer/handshake internals are reported as
+/// gated rather than faked.
+fn vallum_status_report(probe: Option<&str>, prefix: &str) -> Value {
+    let version = std::process::Command::new("vallum")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.lines().next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let interfaces = vallum_interfaces(prefix);
+    let probe_result = probe.map(probe_once);
+
+    let mut notes: Vec<String> = Vec::new();
+    if version.is_none() {
+        notes.push(
+            "no `vallum` binary on PATH — the tunnel tooling is not installed for this user"
+                .to_string(),
+        );
+    }
+    if interfaces.is_empty() {
+        notes.push(format!(
+            "no interface with prefix '{prefix}' exists — the tunnel is down or this machine has none"
+        ));
+    }
+    notes.push(
+        "daemon internals (peers, handshake freshness, byte counters) are root-gated by design; ask the human operator for `sudo vallum show` if you need them".to_string(),
+    );
+
+    let mut next_actions: Vec<String> = Vec::new();
+    if version.is_some() && interfaces.is_empty() {
+        next_actions.push(
+            "Tunnel appears down; ask the human operator to bring it up (systemd unit or `vallum` join flow)".to_string(),
+        );
+    }
+    if !interfaces.is_empty() && probe.is_none() {
+        next_actions.push(
+            "Re-call with `probe` set to the server's tunnel address to verify the tunnel actually carries".to_string(),
+        );
+    }
+    if probe_result
+        .as_ref()
+        .is_some_and(|r| r.get("reachable") == Some(&json!(false)))
+    {
+        next_actions.push(
+            "Interface exists but the probe failed — the tunnel may be a zombie (server unreachable or suite mismatch); report this to the operator rather than retrying in a loop".to_string(),
+        );
+    }
+
+    json!({
+        "summary": match (&version, interfaces.len()) {
+            (Some(v), n) if n > 0 => format!("{v}; {n} tunnel interface(s) present"),
+            (Some(v), _) => format!("{v}; no tunnel interfaces up"),
+            (None, _) => "no vallum binary on PATH".to_string(),
+        },
+        "vallum_version": version,
+        "interfaces": interfaces,
+        "probe": probe_result,
+        "notes": notes,
+        "next_actions": next_actions,
+    })
+}
+
+fn vallum_interfaces(prefix: &str) -> Vec<Value> {
+    let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "addr", "show"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(out.stdout) else {
+        return Vec::new();
+    };
+    parse_ip_addr_output(&text, prefix)
+}
+
+fn parse_ip_addr_output(text: &str, prefix: &str) -> Vec<Value> {
+    let mut interfaces = Vec::new();
+    let mut current: Option<(String, bool, Vec<String>)> = None;
+    let flush = |cur: &mut Option<(String, bool, Vec<String>)>, acc: &mut Vec<Value>| {
+        if let Some((name, up, addrs)) = cur.take() {
+            acc.push(json!({
+                "name": name,
+                "up": up,
+                "addresses": addrs,
+            }));
+        }
+    };
+    for line in text.lines() {
+        if line.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            flush(&mut current, &mut interfaces);
+            let after_index = line.split_once(": ").map(|(_, r)| r).unwrap_or("");
+            let name = after_index
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let up = line.contains(",UP,") || line.contains("<UP,") || line.contains(",UP>");
+            if name.starts_with(prefix) {
+                current = Some((name, up, Vec::new()));
+            }
+        } else if let Some(ref mut cur) = current {
+            let trimmed = line.trim();
+            if let Some(inet) = trimmed.strip_prefix("inet ") {
+                if let Some(addr) = inet.split_whitespace().next() {
+                    cur.2.push(addr.to_string());
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut interfaces);
+    interfaces
+}
+
+fn probe_once(target: &str) -> Value {
+    let started = Instant::now();
+    let out = std::process::Command::new("ping")
+        .args(["-c1", "-W1", target])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let rtt_ms = stdout
+                .split("time=")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<f64>().ok());
+            json!({
+                "target": target,
+                "reachable": true,
+                "rtt_ms": rtt_ms,
+            })
+        }
+        Ok(o) => json!({
+            "target": target,
+            "reachable": false,
+            "detail": String::from_utf8_lossy(&o.stderr).trim().chars().take(160).collect::<String>(),
+        }),
+        Err(e) => {
+            let _ = started;
+            json!({
+                "target": target,
+                "reachable": false,
+                "detail": format!("ping could not execute: {e}"),
+            })
+        }
+    }
 }
 
 fn tool_definitions() -> Value {
@@ -354,6 +516,18 @@ fn tool_definitions() -> Value {
                     "kind": { "type": "string", "enum": ["grant", "audit"], "description": "Artifact type: grant or audit" }
                 },
                 "required": ["artifact_path", "pubkey_path", "kind"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "origin_vallum_status",
+            "description": "Report Vallum tunnel situational awareness visible to an unprivileged agent: vallum binary presence and version, tunnel interfaces with addresses and link state, and an optional ICMP probe through the tunnel. Daemon internals (peers, handshake counters) are root-gated by design; this tool reports exactly what is visible and says why when it is not.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "probe": { "type": "string", "description": "Optional IP address to ping once (1s deadline) as a tunnel reachability probe, e.g. the server's tunnel address" },
+                    "interface_prefix": { "type": "string", "description": "Interface name prefix filter (default: vallum)" }
+                },
                 "additionalProperties": false
             }
         },
@@ -477,9 +651,12 @@ fn classify_daemon_err(msg: &str) -> Value {
             "approval_timeout",
             true,
             msg,
-            &["Ask the human operator to check Live Approvals in Origin Shield or `origin approve`, then retry."],
+            &[
+                "Ask the human operator to check Live Approvals in Origin Shield or `origin approve`, then retry.",
+            ],
         )
-    } else if lower.contains("invalid") || lower.contains("missing") || lower.contains("must start") {
+    } else if lower.contains("invalid") || lower.contains("missing") || lower.contains("must start")
+    {
         mcp_typed_err(
             "invalid_argument",
             false,
@@ -498,7 +675,10 @@ fn classify_daemon_err(msg: &str) -> Value {
 
 fn handle_tool_call(home: &Path, session: &McpSession, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     match name {
         "origin_status" => match DaemonClient::connect(home) {
@@ -573,12 +753,7 @@ fn handle_tool_call(home: &Path, session: &McpSession, params: &Value) -> Value 
                 );
             };
             if !path.starts_with('/') {
-                return mcp_typed_err(
-                    "invalid_argument",
-                    false,
-                    "path must start with '/'",
-                    &[],
-                );
+                return mcp_typed_err("invalid_argument", false, "path must start with '/'", &[]);
             }
             let body = args.get("body").and_then(Value::as_str).unwrap_or("");
             let idempotency_key = args
@@ -599,10 +774,7 @@ fn handle_tool_call(home: &Path, session: &McpSession, params: &Value) -> Value 
                     }
                 }
             }
-            let full_path = append_query_params(
-                path,
-                args.get("query").and_then(Value::as_object),
-            );
+            let full_path = append_query_params(path, args.get("query").and_then(Value::as_object));
             let client = match DaemonClient::connect(home) {
                 Ok(c) => c,
                 Err(_) => return mcp_locked_err(),
@@ -761,7 +933,10 @@ fn handle_tool_call(home: &Path, session: &McpSession, params: &Value) -> Value 
             };
             let query = origin_memory::MemoryQuery {
                 text: args.get("text").and_then(Value::as_str).map(str::to_string),
-                topic: args.get("topic").and_then(Value::as_str).map(str::to_string),
+                topic: args
+                    .get("topic")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 since: args.get("since").and_then(Value::as_u64),
                 until: args.get("until").and_then(Value::as_u64),
                 min_trust: min_trust.unwrap_or(TrustLevel::AgentApproved),
@@ -783,7 +958,10 @@ fn handle_tool_call(home: &Path, session: &McpSession, params: &Value) -> Value 
                         .any(|h| h.effective_trust == TrustLevel::AgentQuarantined);
                     let content_trust = if untrusted_content_present {
                         "contains_untrusted_agent_quarantined"
-                    } else if hits.iter().all(|h| h.effective_trust == TrustLevel::HumanTrusted) {
+                    } else if hits
+                        .iter()
+                        .all(|h| h.effective_trust == TrustLevel::HumanTrusted)
+                    {
                         "human_trusted"
                     } else {
                         "human_or_approved"
@@ -864,7 +1042,9 @@ fn handle_tool_call(home: &Path, session: &McpSession, params: &Value) -> Value 
                             "secret_smuggling_refused",
                             false,
                             msg,
-                            &["Ask the human operator to store API credentials via `origin guard secret set` or Origin Shield -> AI Firewall instead of agent memory."],
+                            &[
+                                "Ask the human operator to store API credentials via `origin guard secret set` or Origin Shield -> AI Firewall instead of agent memory.",
+                            ],
                         )
                     } else {
                         mcp_err(msg)
@@ -881,6 +1061,24 @@ fn handle_tool_call(home: &Path, session: &McpSession, params: &Value) -> Value 
                 Ok(report) => mcp_ok(json!(report)),
                 Err(e) => mcp_err(e.to_string()),
             }
+        }
+        "origin_vallum_status" => {
+            let probe = args.get("probe").and_then(Value::as_str);
+            if let Some(pr) = probe {
+                if pr.trim().parse::<std::net::IpAddr>().is_err() {
+                    return mcp_typed_err(
+                        "invalid_argument",
+                        false,
+                        "probe must be a bare IP address (e.g. 10.7.0.1)",
+                        &["Pass the server's tunnel address as a bare IPv4/IPv6 literal."],
+                    );
+                }
+            }
+            let prefix = args
+                .get("interface_prefix")
+                .and_then(Value::as_str)
+                .unwrap_or("vallum");
+            mcp_ok(vallum_status_report(probe, prefix))
         }
         other => mcp_err(format!("Unknown MCP tool '{other}'")),
     }
@@ -1055,14 +1253,14 @@ fn is_sensitive_field_key(key: &str) -> bool {
         return false;
     }
     SENSITIVE_JSON_KEYS.contains(&lower.as_str())
-        || SENSITIVE_KEY_SUFFIXES.iter().any(|suf| lower.ends_with(suf))
+        || SENSITIVE_KEY_SUFFIXES
+            .iter()
+            .any(|suf| lower.ends_with(suf))
 }
 
 fn is_already_redacted(s: &str) -> bool {
     let t = s.trim();
-    t.is_empty()
-        || t == "[REDACTED_BY_ORIGIN_GUARD]"
-        || t == SECONDARY_REDACTED
+    t.is_empty() || t == "[REDACTED_BY_ORIGIN_GUARD]" || t == SECONDARY_REDACTED
 }
 
 fn scrub_embedded_prefixes_and_pem(input: &str) -> (String, usize) {
@@ -1377,7 +1575,8 @@ mod tests {
 
     #[test]
     fn daemon_errors_map_to_typed_mcp_categories() {
-        let rl = classify_daemon_err("rate limit exceeded for secret 'openai' (retry_after_secs=12)");
+        let rl =
+            classify_daemon_err("rate limit exceeded for secret 'openai' (retry_after_secs=12)");
         let text = rl["content"][0]["text"].as_str().unwrap();
         let v: Value = serde_json::from_str(text).unwrap();
         assert_eq!(v["error_type"], "rate_limited");
@@ -1411,6 +1610,66 @@ mod tests {
         assert_eq!(status["session"]["agent_label"], "claude-code");
         assert_eq!(status["session"]["agent_version"], "2.3.1");
         assert!(!status["next_actions"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ip_addr_output_parses_multi_digit_indexes_and_prefix_filter() {
+        let sample = concat!(
+            "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536\n",
+            "    inet 127.0.0.1/8 scope host lo\n",
+            "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n",
+            "    inet 192.168.1.10/24 brd 192.168.1.255 scope global eth0\n",
+            "12: vallum-laptop: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420\n",
+            "    inet 10.7.0.2/20 scope global vallum-laptop\n",
+            "13: vallum0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420\n",
+            "    inet 10.99.90.6/24 scope global vallum0\n",
+        );
+        let ifs = parse_ip_addr_output(sample, "vallum");
+        assert_eq!(ifs.len(), 2);
+        assert_eq!(ifs[0]["name"], "vallum-laptop");
+        assert_eq!(ifs[0]["addresses"][0], "10.7.0.2/20");
+        assert_eq!(ifs[0]["up"], true);
+        assert_eq!(ifs[1]["name"], "vallum0");
+        // a different prefix filters everything out
+        assert!(parse_ip_addr_output(sample, "wg").is_empty());
+    }
+
+    #[test]
+    fn vallum_status_tool_is_listed_and_validates_probe() {
+        let defs = tool_definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        assert!(names.contains(&"origin_vallum_status"));
+
+        let bad = handle_tool_call(
+            Path::new("/tmp/origin-guard-nonexistent-mcp-test-home"),
+            &McpSession::from_env(),
+            &json!({"name": "origin_vallum_status", "arguments": {"probe": "not-an-ip; rm -rf /"}}),
+        );
+        let text = bad["content"][0]["text"].as_str().unwrap();
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["error_type"], "invalid_argument");
+
+        // no probe: the report must carry the honest-degradation notes either way
+        let ok = handle_tool_call(
+            Path::new("/tmp/origin-guard-nonexistent-mcp-test-home"),
+            &McpSession::from_env(),
+            &json!({"name": "origin_vallum_status", "arguments": {}}),
+        );
+        let text = ok["content"][0]["text"].as_str().unwrap();
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert!(
+            v["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| { n.as_str().unwrap_or("").contains("root-gated") })
+        );
     }
 
     #[test]
