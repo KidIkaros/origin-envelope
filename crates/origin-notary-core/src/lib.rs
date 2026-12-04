@@ -851,19 +851,9 @@ pub fn verify_release_manifest(
             "ROOT KEY MISMATCH: pubkey bundle does not match manifest root_key_fingerprint".into(),
         );
     }
-    let info = origin_envelope::inspect(proof_armored.as_bytes())
-        .map_err(|e| format!("proof is structurally invalid: {e}"))?;
-    let sender_keys = pks.sender_keys_for_suites(&info.signature_suites)?;
-    let md = verify_detached_with_archival(
-        &mut manifest_bytes,
-        proof_armored.as_bytes(),
-        RELEASE_SIGN_CONTEXT.as_bytes(),
-        TrustPolicy::ArchivalRoot,
-        &sender_keys,
-    )
-    .map_err(|e| format!("PROOF DOES NOT VERIFY: {e}"))?;
+    let legs = verify_release_proof(&mut manifest_bytes, proof_armored, pks)?;
     Ok(ReleaseVerdict {
-        legs: md.legs.iter().map(|l| l.name().to_string()).collect(),
+        legs,
         project: manifest.project,
         version: manifest.version,
         tag: manifest.tag,
@@ -1567,5 +1557,492 @@ mod tests {
     fn empty_manifest_refused() {
         let files = sample(0);
         assert!(seal_checkpoint(&files, &test_seed(), "c").is_err());
+    }
+}
+
+
+// ── Two-tier release signing: root-signed Agent Grants ──────────────────
+//
+// The release root is cold and signs rarely; operational keys sign releases
+// under a root-signed grant. See note 24 §14 for the ratified design.
+
+pub const RELEASE_GRANT_CONTEXT: &str = "origin-release-grant-v1";
+pub const RELEASE_REVOCATION_CONTEXT: &str = "origin-release-revocation-v1";
+const GRANT_FORMAT: &str = "origin-release-grant-v1";
+const REVOCATION_FORMAT: &str = "origin-release-revocation-v1";
+const GRANT_ID_DOMAIN: &[u8] = b"origin-release-grant-id-v1";
+
+/// Verify a detached release proof over canonical bytes WITHOUT fingerprint
+/// pinning — the caller is responsible for anchoring the key (directly for
+/// root-signed releases, or via a grant chain for operational keys).
+pub fn verify_release_proof(
+    mut bytes: &[u8],
+    proof_armored: &str,
+    pks: &NotaryPublicKeys,
+) -> Result<Vec<String>, String> {
+    verify_release_proof_ctx(&mut bytes, proof_armored, pks, RELEASE_SIGN_CONTEXT.as_bytes())
+}
+
+fn verify_release_proof_ctx(
+    bytes: &mut &[u8],
+    proof_armored: &str,
+    pks: &NotaryPublicKeys,
+    context: &[u8],
+) -> Result<Vec<String>, String> {
+    let info = origin_envelope::inspect(proof_armored.as_bytes())
+        .map_err(|e| format!("proof is structurally invalid: {e}"))?;
+    let sender_keys = pks.sender_keys_for_suites(&info.signature_suites)?;
+    let md = verify_detached_with_archival(
+        bytes,
+        proof_armored.as_bytes(),
+        context,
+        TrustPolicy::ArchivalRoot,
+        &sender_keys,
+    )
+    .map_err(|e| format!("PROOF DOES NOT VERIFY: {e}"))?;
+    Ok(md.legs.iter().map(|l| l.name().to_string()).collect())
+}
+
+fn sign_canonical_doc<R: rand::RngCore + rand::CryptoRng>(
+    mut bytes: &[u8],
+    seed: &[u8; 32],
+    context: &[u8],
+    rng: &mut R,
+) -> Result<Vec<u8>, String> {
+    let identity = SigningIdentity::from_seed(seed, signing_domain())
+        .map_err(|e| format!("identity: {e}"))?;
+    let (ed_sk, slh_sk) = (ed448_keypair_from(seed)?.1, slh128s_keypair_from(seed)?.1);
+    sign_detached_archival_hedged(
+        &mut bytes,
+        &identity,
+        Some(ArchivalSignerKey::Ed448Slh128s(&ed_sk, &slh_sk)),
+        context,
+        true,
+        rng,
+    )
+    .map_err(|e| format!("seal: {e}"))
+}
+
+fn valid_iso_utc(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 20
+        && b[4] == b'-' && b[7] == b'-' && b[10] == b'T'
+        && b[13] == b':' && b[16] == b':' && b[19] == b'Z'
+        && b.iter().enumerate().all(|(i, c)| {
+            matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || c.is_ascii_digit()
+        })
+}
+
+fn key_fingerprint_of(pks: &NotaryPublicKeys) -> Result<String, String> {
+    let ed = pks.ed448_pk.as_ref().ok_or("pubkey bundle missing ed448_pk")?;
+    let slh = pks
+        .slh_dsa_128s_pk
+        .as_ref()
+        .ok_or("pubkey bundle missing slh_dsa_128s_pk")?;
+    Ok(release_root_fingerprint(ed, slh))
+}
+
+/// A root-signed delegation of release-signing authority to an operational key.
+#[derive(Debug, Clone)]
+pub struct ReleaseGrant {
+    pub grant_id: String,
+    pub project: String,
+    pub root_key_fingerprint: String,
+    pub operational_key_fingerprint: String,
+    pub issued_at_utc: String,
+    pub not_before_utc: String,
+    pub expires_at_utc: String,
+}
+
+fn grant_body_json(g: &ReleaseGrant, include_id: bool) -> String {
+    let mut s = String::from("{\"format\":");
+    s.push_str(&json_str(GRANT_FORMAT));
+    if include_id {
+        s.push_str(",\"grant_id\":");
+        s.push_str(&json_str(&g.grant_id));
+    }
+    let _ = write!(
+        s,
+        ",\"project\":{},\"root_key_fingerprint\":{},\"operational_key_fingerprint\":{},\"issued_at_utc\":{},\"not_before_utc\":{},\"expires_at_utc\":{}}}",
+        json_str(&g.project),
+        json_str(&g.root_key_fingerprint),
+        json_str(&g.operational_key_fingerprint),
+        json_str(&g.issued_at_utc),
+        json_str(&g.not_before_utc),
+        json_str(&g.expires_at_utc),
+    );
+    s
+}
+
+fn compute_grant_id(g: &ReleaseGrant) -> String {
+    let mut h = Blake3::new();
+    h.update(GRANT_ID_DOMAIN);
+    h.update(grant_body_json(g, false).as_bytes());
+    hex::encode(h.finalize().as_bytes())
+}
+
+pub fn build_release_grant(
+    project: &str,
+    root_key_fingerprint: &str,
+    operational_key_fingerprint: &str,
+    issued_at_utc: &str,
+    not_before_utc: &str,
+    expires_at_utc: &str,
+) -> Result<ReleaseGrant, String> {
+    for (t, what) in [(issued_at_utc, "issued_at_utc"), (not_before_utc, "not_before_utc"), (expires_at_utc, "expires_at_utc")] {
+        if !valid_iso_utc(t) {
+            return Err(format!("{what} must be ISO UTC `YYYY-MM-DDTHH:MM:SSZ`"));
+        }
+    }
+    if expires_at_utc <= not_before_utc {
+        return Err("expires_at_utc must be after not_before_utc".into());
+    }
+    let mut g = ReleaseGrant {
+        grant_id: String::new(),
+        project: project.to_string(),
+        root_key_fingerprint: root_key_fingerprint.to_string(),
+        operational_key_fingerprint: operational_key_fingerprint.to_string(),
+        issued_at_utc: issued_at_utc.to_string(),
+        not_before_utc: not_before_utc.to_string(),
+        expires_at_utc: expires_at_utc.to_string(),
+    };
+    g.grant_id = compute_grant_id(&g);
+    Ok(g)
+}
+
+pub fn release_grant_to_json(g: &ReleaseGrant) -> Result<String, String> {
+    if compute_grant_id(g) != g.grant_id {
+        return Err("grant_id does not match grant body".into());
+    }
+    Ok(grant_body_json(g, true))
+}
+
+/// Parse a canonical grant; refuses non-canonical byte form and id mismatches.
+pub fn release_grant_from_json(text: &str) -> Result<ReleaseGrant, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("grant is not valid JSON: {e}"))?;
+    if v["format"] != GRANT_FORMAT {
+        return Err("grant format tag mismatch".into());
+    }
+    let get = |k: &str| v[k].as_str().map(str::to_string).ok_or(format!("grant missing {k}"));
+    let g = ReleaseGrant {
+        grant_id: get("grant_id")?,
+        project: get("project")?,
+        root_key_fingerprint: get("root_key_fingerprint")?,
+        operational_key_fingerprint: get("operational_key_fingerprint")?,
+        issued_at_utc: get("issued_at_utc")?,
+        not_before_utc: get("not_before_utc")?,
+        expires_at_utc: get("expires_at_utc")?,
+    };
+    if compute_grant_id(&g) != g.grant_id {
+        return Err("grant_id does not match grant body".into());
+    }
+    if grant_body_json(&g, true) != text {
+        return Err("grant is not in canonical byte form".into());
+    }
+    Ok(g)
+}
+
+/// Sign canonical grant bytes with the ROOT key. Fails closed before signing
+/// if the seed's fingerprint does not match the grant's root_key_fingerprint.
+pub fn sign_release_grant<R: rand::RngCore + rand::CryptoRng>(
+    grant_bytes: &[u8],
+    root_seed: &[u8; 32],
+    rng: &mut R,
+) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(grant_bytes).map_err(|_| "grant is not UTF-8")?;
+    let g = release_grant_from_json(text)?;
+    let (ed_pk, _) = ed448_keypair_from(root_seed)?;
+    let (slh_pk, _) = slh128s_keypair_from(root_seed)?;
+    if release_root_fingerprint(&ed_pk, &slh_pk) != g.root_key_fingerprint {
+        return Err("root key does not match grant root_key_fingerprint — refusing to sign".into());
+    }
+    sign_canonical_doc(grant_bytes, root_seed, RELEASE_GRANT_CONTEXT.as_bytes(), rng)
+}
+
+/// Sign a canonical release manifest with an OPERATIONAL key under a grant.
+/// Fails closed before signing unless the manifest is canonical, its project
+/// is in grant scope, its `released_at_utc` falls inside the grant window,
+/// and the seed's fingerprint matches the grant's operational key.
+pub fn sign_release_manifest_operational<R: rand::RngCore + rand::CryptoRng>(
+    manifest_bytes: &[u8],
+    op_seed: &[u8; 32],
+    grant: &ReleaseGrant,
+    rng: &mut R,
+) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(manifest_bytes).map_err(|_| "release manifest is not UTF-8")?;
+    let manifest = release_manifest_from_json(text)?;
+    if manifest.project != grant.project {
+        return Err("SCOPE VIOLATION: manifest project outside grant scope — refusing to sign".into());
+    }
+    if manifest.released_at_utc < grant.not_before_utc || manifest.released_at_utc > grant.expires_at_utc {
+        return Err("GRANT NOT VALID at release time — refusing to sign".into());
+    }
+    let (ed_pk, _) = ed448_keypair_from(op_seed)?;
+    let (slh_pk, _) = slh128s_keypair_from(op_seed)?;
+    if release_root_fingerprint(&ed_pk, &slh_pk) != grant.operational_key_fingerprint {
+        return Err("operational key does not match grant — refusing to sign".into());
+    }
+    sign_canonical_doc(manifest_bytes, op_seed, RELEASE_SIGN_CONTEXT.as_bytes(), rng)
+}
+
+/// Verify a signed grant: canonical form, root pinning, proof.
+pub fn verify_release_grant(
+    grant_bytes: &[u8],
+    proof_armored: &str,
+    root_pks: &NotaryPublicKeys,
+) -> Result<ReleaseGrant, String> {
+    let text = std::str::from_utf8(grant_bytes).map_err(|_| "grant is not UTF-8")?;
+    let g = release_grant_from_json(text)?;
+    if key_fingerprint_of(root_pks)? != g.root_key_fingerprint {
+        return Err("ROOT KEY MISMATCH: pubkey bundle does not match grant root_key_fingerprint".into());
+    }
+    verify_release_proof_ctx(&mut &*grant_bytes, proof_armored, root_pks, RELEASE_GRANT_CONTEXT.as_bytes())?;
+    Ok(g)
+}
+
+/// A root-signed revocation of a grant.
+#[derive(Debug, Clone)]
+pub struct ReleaseRevocation {
+    pub grant_id: String,
+    pub revoked_at_utc: String,
+    pub reason: String,
+}
+
+pub fn release_revocation_to_json(r: &ReleaseRevocation) -> String {
+    format!(
+        "{{\"format\":{},\"grant_id\":{},\"revoked_at_utc\":{},\"reason\":{}}}",
+        json_str(REVOCATION_FORMAT),
+        json_str(&r.grant_id),
+        json_str(&r.revoked_at_utc),
+        json_str(&r.reason),
+    )
+}
+
+pub fn release_revocation_from_json(text: &str) -> Result<ReleaseRevocation, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("revocation is not valid JSON: {e}"))?;
+    if v["format"] != REVOCATION_FORMAT {
+        return Err("revocation format tag mismatch".into());
+    }
+    let r = ReleaseRevocation {
+        grant_id: v["grant_id"].as_str().ok_or("revocation missing grant_id")?.to_string(),
+        revoked_at_utc: v["revoked_at_utc"].as_str().ok_or("revocation missing revoked_at_utc")?.to_string(),
+        reason: v["reason"].as_str().unwrap_or("").to_string(),
+    };
+    if release_revocation_to_json(&r) != text {
+        return Err("revocation is not in canonical byte form".into());
+    }
+    Ok(r)
+}
+
+pub fn sign_release_revocation<R: rand::RngCore + rand::CryptoRng>(
+    rev_bytes: &[u8],
+    root_seed: &[u8; 32],
+    rng: &mut R,
+) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(rev_bytes).map_err(|_| "revocation is not UTF-8")?;
+    release_revocation_from_json(text)?;
+    sign_canonical_doc(rev_bytes, root_seed, RELEASE_REVOCATION_CONTEXT.as_bytes(), rng)
+}
+
+pub fn verify_release_revocation(
+    rev_bytes: &[u8],
+    proof_armored: &str,
+    root_pks: &NotaryPublicKeys,
+) -> Result<ReleaseRevocation, String> {
+    let text = std::str::from_utf8(rev_bytes).map_err(|_| "revocation is not UTF-8")?;
+    let r = release_revocation_from_json(text)?;
+    verify_release_proof_ctx(&mut &*rev_bytes, proof_armored, root_pks, RELEASE_REVOCATION_CONTEXT.as_bytes())?;
+    Ok(r)
+}
+
+/// What successful chain verification reports.
+#[derive(Debug, Clone)]
+pub struct ChainVerdict {
+    pub release: ReleaseVerdict,
+    pub grant_id: String,
+    pub operational_key_fingerprint: String,
+    pub grant_expires_at_utc: String,
+}
+
+/// Full chain verification for operationally-signed releases:
+/// root pin → grant (root-signed, canonical, unrevoked, project + time in
+/// scope) → operational key fingerprint match → manifest proof.
+///
+/// Time scope uses the manifest's `released_at_utc`: grants bound *issuance*,
+/// not verification, so old releases keep verifying after the grant expires.
+pub fn verify_release_chain(
+    manifest_bytes: &[u8],
+    manifest_proof: &str,
+    op_pks: &NotaryPublicKeys,
+    grant_bytes: &[u8],
+    grant_proof: &str,
+    root_pks: &NotaryPublicKeys,
+    revocations: &[(&[u8], &str)],
+) -> Result<ChainVerdict, String> {
+    let grant = verify_release_grant(grant_bytes, grant_proof, root_pks)?;
+
+    for (rev_bytes, rev_proof) in revocations {
+        if let Ok(rev) = verify_release_revocation(rev_bytes, rev_proof, root_pks) {
+            if rev.grant_id == grant.grant_id {
+                return Err(format!("GRANT REVOKED at {} — refusing chain", rev.revoked_at_utc));
+            }
+        }
+    }
+
+    let op_fp = key_fingerprint_of(op_pks)?;
+    if op_fp != grant.operational_key_fingerprint {
+        return Err("OPERATIONAL KEY MISMATCH: key does not match grant".into());
+    }
+
+    let text = std::str::from_utf8(manifest_bytes).map_err(|_| "release manifest is not UTF-8")?;
+    let manifest = release_manifest_from_json(text)?;
+    if manifest.project != grant.project {
+        return Err(format!(
+            "SCOPE VIOLATION: grant covers `{}` but manifest is `{}`",
+            grant.project, manifest.project
+        ));
+    }
+    if manifest.released_at_utc < grant.not_before_utc || manifest.released_at_utc > grant.expires_at_utc {
+        return Err(format!(
+            "GRANT NOT VALID at release time {} (window {}..{})",
+            manifest.released_at_utc, grant.not_before_utc, grant.expires_at_utc
+        ));
+    }
+
+    let legs = verify_release_proof(&mut &*manifest_bytes, manifest_proof, op_pks)?;
+    Ok(ChainVerdict {
+        release: ReleaseVerdict {
+            legs,
+            project: manifest.project,
+            version: manifest.version,
+            tag: manifest.tag,
+            released_at_utc: manifest.released_at_utc,
+            root_key_fingerprint: grant.root_key_fingerprint.clone(),
+            artifacts: manifest.artifacts.len(),
+        },
+        grant_id: grant.grant_id,
+        operational_key_fingerprint: op_fp,
+        grant_expires_at_utc: grant.expires_at_utc,
+    })
+}
+
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[test]
+    fn grant_canonical_roundtrip_and_rejection() {
+        let g = build_release_grant(
+            "origin-crypto-sdk", &"a".repeat(64), &"b".repeat(64),
+            "2026-12-04T00:00:00Z", "2026-12-04T00:00:00Z", "2027-06-01T00:00:00Z",
+        ).unwrap();
+        assert_eq!(g.grant_id.len(), 64);
+        let json = release_grant_to_json(&g).unwrap();
+        assert!(!json.contains(' '), "canonical form has no whitespace");
+        let parsed = release_grant_from_json(&json).unwrap();
+        assert_eq!(parsed.grant_id, g.grant_id);
+        // non-canonical whitespace refused
+        assert!(release_grant_from_json(&json.replace("{\"format\"", "{ \"format\"")).is_err());
+        // tampered body breaks id binding
+        let tampered = json.replace("origin-crypto-sdk", "origin-other-sdk");
+        assert!(release_grant_from_json(&tampered).is_err());
+        // bad window ordering refused at build time
+        assert!(build_release_grant(
+            "p", &"a".repeat(64), &"b".repeat(64),
+            "2026-12-04T00:00:00Z", "2027-06-01T00:00:00Z", "2026-12-04T00:00:00Z",
+        ).is_err());
+    }
+
+    #[test]
+    fn revocation_canonical_roundtrip() {
+        let r = ReleaseRevocation {
+            grant_id: "c".repeat(64),
+            revoked_at_utc: "2027-01-01T00:00:00Z".into(),
+            reason: "key compromise".into(),
+        };
+        let json = release_revocation_to_json(&r);
+        let parsed = release_revocation_from_json(&json).unwrap();
+        assert_eq!(parsed.grant_id, r.grant_id);
+        assert!(release_revocation_from_json(&json.replace("\"grant_id\"", " \"grant_id\"")).is_err());
+    }
+
+    /// Full two-tier crypto roundtrip — slow (SLH-DSA), run release-mode.
+    #[test]
+    #[ignore]
+    fn chain_roundtrip_release_mode() {
+        let mut rng = rand::thread_rng();
+        let root_seed = [0x42u8; 32];
+        let op_seed = [0x77u8; 32];
+        let root_pks = parse_pubkey_bundle(&pubkey_bundle_json(&root_seed).unwrap()).unwrap();
+        let op_pks = parse_pubkey_bundle(&pubkey_bundle_json(&op_seed).unwrap()).unwrap();
+        let root_fp = key_fingerprint_of(&root_pks).unwrap();
+        let op_fp = key_fingerprint_of(&op_pks).unwrap();
+
+        let grant = build_release_grant(
+            "origin-crypto-sdk", &root_fp, &op_fp,
+            "2026-12-04T00:00:00Z", "2026-12-01T00:00:00Z", "2027-06-01T00:00:00Z",
+        ).unwrap();
+        let grant_json = release_grant_to_json(&grant).unwrap();
+        let grant_proof = String::from_utf8(sign_release_grant(grant_json.as_bytes(), &root_seed, &mut rng).unwrap()).unwrap();
+        // root pinning: grant verifies under root
+        verify_release_grant(grant_json.as_bytes(), &grant_proof, &root_pks).unwrap();
+        // operational key cannot forge a grant naming itself
+        assert!(sign_release_grant(grant_json.as_bytes(), &op_seed, &mut rng).is_err());
+
+        // operational key signs a release manifest naming the ROOT fp
+        let dir = std::env::temp_dir().join(format!("chain-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let art = dir.join("a.bin");
+        std::fs::write(&art, b"artifact").unwrap();
+        let (size, sha3, blake3) = dual_digest_file(&art).unwrap();
+        let manifest = build_release_manifest(
+            "origin-crypto-sdk", "0.13.0", "v0.13.0", "2026-12-04T12:00:00Z", &root_fp,
+            vec![ReleaseArtifact { name: "a.bin".into(), size, sha3, blake3 }],
+        ).unwrap();
+        let mjson = release_manifest_to_json(&manifest).unwrap();
+        let mproof = String::from_utf8(sign_release_manifest_operational(mjson.as_bytes(), &op_seed, &grant, &mut rng).unwrap()).unwrap();
+
+        // green chain
+        let verdict = verify_release_chain(
+            mjson.as_bytes(), &mproof, &op_pks,
+            grant_json.as_bytes(), &grant_proof, &root_pks, &[],
+        ).unwrap();
+        assert_eq!(verdict.grant_id, grant.grant_id);
+        assert!(verdict.release.legs.iter().any(|l| l.contains("Ed448")));
+
+        // wrong operational key fails
+        let other_seed = [0x99u8; 32];
+        let other_pks = parse_pubkey_bundle(&pubkey_bundle_json(&other_seed).unwrap()).unwrap();
+        assert!(verify_release_chain(
+            mjson.as_bytes(), &mproof, &other_pks,
+            grant_json.as_bytes(), &grant_proof, &root_pks, &[],
+        ).is_err());
+
+        // out-of-scope project fails
+        let wrong_project = mjson.replace("origin-crypto-sdk", "stoa");
+        assert!(verify_release_chain(
+            wrong_project.as_bytes(), &mproof, &op_pks,
+            grant_json.as_bytes(), &grant_proof, &root_pks, &[],
+        ).is_err());
+
+        // revocation kills the chain
+        let rev = ReleaseRevocation {
+            grant_id: grant.grant_id.clone(),
+            revoked_at_utc: "2026-12-05T00:00:00Z".into(),
+            reason: "test".into(),
+        };
+        let rev_json = release_revocation_to_json(&rev);
+        let rev_proof = String::from_utf8(sign_release_revocation(rev_json.as_bytes(), &root_seed, &mut rng).unwrap()).unwrap();
+        let err = verify_release_chain(
+            mjson.as_bytes(), &mproof, &op_pks,
+            grant_json.as_bytes(), &grant_proof, &root_pks,
+            &[(rev_json.as_bytes(), rev_proof.as_str())],
+        ).unwrap_err();
+        assert!(err.contains("REVOKED"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
