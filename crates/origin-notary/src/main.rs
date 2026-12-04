@@ -7,6 +7,7 @@
 //! `notarize` is the compound command covering the common case in one shot;
 //! the subcommands below it are the primitives for unusual workflows.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -269,6 +270,9 @@ enum Cmd {
         /// (the blob given by --key is then the operational key, not the root).
         #[arg(long)]
         grant: Option<PathBuf>,
+        /// Append the release attestation to this chain directory in the same ceremony.
+        #[arg(long)]
+        log_chain: Option<PathBuf>,
     },
     /// Verify a signed release manifest fully offline: canonical byte form,
     /// root-key pinning, proof under the ArchivalRoot policy, and (with
@@ -300,6 +304,17 @@ enum Cmd {
         /// of the grant fails the chain closed.
         #[arg(long)]
         revocation: Vec<PathBuf>,
+        /// Require the manifest hash to be present as a valid release event in
+        /// the attestation chain. Opt-in strictness, never implicit.
+        #[arg(long)]
+        require_log_entry: bool,
+        /// Attestation chain directory for --require-log-entry (default: release-chain).
+        #[arg(long)]
+        log_chain: Option<PathBuf>,
+        /// Additional public-key bundle for attestation-chain verification
+        /// (repeatable; root and current operational bundles are included automatically).
+        #[arg(long)]
+        log_pubkey: Vec<PathBuf>,
     },
     /// Issue a root-signed grant delegating release-signing authority to an
     /// operational key. This is a ROOT ceremony — run it cold.
@@ -327,6 +342,9 @@ enum Cmd {
         /// Where to write the canonical grant JSON.
         #[arg(short, long)]
         out: PathBuf,
+        /// Append the grant attestation to this chain directory in the same ceremony.
+        #[arg(long)]
+        log_chain: Option<PathBuf>,
     },
     /// Declare a successor root key: the current root signs a continuity
     /// precommitment. ROOT ceremony — run it cold, publish it early.
@@ -348,6 +366,9 @@ enum Cmd {
         /// Where to write the canonical continuity document.
         #[arg(short, long)]
         out: PathBuf,
+        /// Append the continuity attestation to this chain directory in the same ceremony.
+        #[arg(long)]
+        log_chain: Option<PathBuf>,
     },
     /// Verify a continuity document against the current root public-key bundle.
     ContinuityVerify {
@@ -390,6 +411,64 @@ enum Cmd {
         /// Where to write the canonical revocation JSON.
         #[arg(short, long)]
         out: PathBuf,
+        /// Append the revocation attestation to this chain directory in the same ceremony.
+        #[arg(long)]
+        log_chain: Option<PathBuf>,
+    },
+    /// Create the genesis entry of an attestation chain. ROOT ceremony — the
+    /// genesis hash belongs in RELEASE-KEYS.md beside the root fingerprint.
+    LogGenesis {
+        /// Chain directory to receive 000000.json and 000000.osig.
+        chain: PathBuf,
+        /// Exported root public-key bundle committed to by the genesis entry.
+        #[arg(long)]
+        root_pubkey: PathBuf,
+        /// Root key blob (cold).
+        #[arg(short, long)]
+        key: PathBuf,
+        /// Read the key passphrase from this file instead of a hidden prompt
+        /// or the ORIGIN_NOTARY_PASSPHRASE environment variable.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Genesis time claim, strict ISO UTC (default: now).
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Append an existing canonical event document to an attestation chain.
+    /// Prefer the --log-chain option on the issuance/signing commands so the
+    /// event and its chain entry are produced in the same ceremony.
+    LogAppend {
+        /// Existing chain directory.
+        chain: PathBuf,
+        /// Event type: grant | release | revocation | continuity (unknown future
+        /// types are accepted and preserved; genesis is refused here).
+        #[arg(long)]
+        event_type: String,
+        /// Canonical event document bytes to commit to by hash.
+        #[arg(long)]
+        event: PathBuf,
+        /// Signing key blob: root for grant/revocation/continuity, operational
+        /// key for normal release events.
+        #[arg(short, long)]
+        key: PathBuf,
+        /// Read the key passphrase from this file instead of a hidden prompt
+        /// or the ORIGIN_NOTARY_PASSPHRASE environment variable.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Entry time claim, strict ISO UTC. Defaults to the event document's
+        /// own timestamp for v1 event types, otherwise now.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Verify an attestation chain: canonical entries, sequence/hash linkage,
+    /// genesis commitment, and signer self-authentication.
+    LogVerify {
+        /// Chain directory containing numbered .json/.osig pairs.
+        chain: PathBuf,
+        /// Trusted public-key bundle (repeatable). Must include every signer
+        /// present in the chain being verified.
+        #[arg(long = "pubkey", required = true)]
+        pubkeys: Vec<PathBuf>,
     },
 }
 
@@ -462,28 +541,284 @@ fn run(cmd: Cmd) -> Result<(), String> {
                 &out,
             )
         }
-        Cmd::ReleaseSign { manifest, key, passphrase_file, out, grant } => {
-            cmd_release_sign(&manifest, &key, passphrase_file.as_deref(), out, grant)
+        Cmd::ReleaseSign { manifest, key, passphrase_file, out, grant, log_chain } => {
+            cmd_release_sign(&manifest, &key, passphrase_file.as_deref(), out, grant, log_chain)
         }
-        Cmd::ReleaseVerify { manifest, proof, pubkey, files, chain, grant, op_pubkey, revocation } => {
-            cmd_release_verify(&manifest, proof, &pubkey, files, chain, grant, op_pubkey, revocation)
+        Cmd::ReleaseVerify { manifest, proof, pubkey, files, chain, grant, op_pubkey, revocation, require_log_entry, log_chain, log_pubkey } => {
+            cmd_release_verify(
+                &manifest,
+                proof,
+                &pubkey,
+                files,
+                chain,
+                grant,
+                op_pubkey,
+                revocation,
+                require_log_entry,
+                log_chain,
+                log_pubkey,
+            )
         }
-        Cmd::GrantIssue { project, op_pubkey, not_before, expires, issued_at, key, passphrase_file, out } => {
-            cmd_grant_issue(&project, &op_pubkey, &not_before, &expires, issued_at.as_deref(), &key, passphrase_file.as_deref(), &out)
+        Cmd::GrantIssue { project, op_pubkey, not_before, expires, issued_at, key, passphrase_file, out, log_chain } => {
+            cmd_grant_issue(&project, &op_pubkey, &not_before, &expires, issued_at.as_deref(), &key, passphrase_file.as_deref(), &out, log_chain)
         }
         Cmd::GrantVerify { grant, proof, pubkey } => cmd_grant_verify(&grant, proof, &pubkey),
-        Cmd::ContinuityDeclare { successor_pubkey, note, declared_at, key, passphrase_file, out } => {
-            cmd_continuity_declare(&successor_pubkey, &note, declared_at.as_deref(), &key, passphrase_file.as_deref(), &out)
+        Cmd::ContinuityDeclare { successor_pubkey, note, declared_at, key, passphrase_file, out, log_chain } => {
+            cmd_continuity_declare(&successor_pubkey, &note, declared_at.as_deref(), &key, passphrase_file.as_deref(), &out, log_chain)
         }
         Cmd::ContinuityVerify { document, proof, pubkey } => cmd_continuity_verify(&document, proof, &pubkey),
-        Cmd::RevokeGrant { grant, reason, revoked_at, key, passphrase_file, out } => {
-            cmd_revoke_grant(&grant, &reason, revoked_at.as_deref(), &key, passphrase_file.as_deref(), &out)
+        Cmd::RevokeGrant { grant, reason, revoked_at, key, passphrase_file, out, log_chain } => {
+            cmd_revoke_grant(&grant, &reason, revoked_at.as_deref(), &key, passphrase_file.as_deref(), &out, log_chain)
         }
+        Cmd::LogGenesis { chain, root_pubkey, key, passphrase_file, at } => {
+            cmd_log_genesis(&chain, &root_pubkey, &key, passphrase_file.as_deref(), at.as_deref())
+        }
+        Cmd::LogAppend { chain, event_type, event, key, passphrase_file, at } => {
+            cmd_log_append(&chain, &event_type, &event, &key, passphrase_file.as_deref(), at.as_deref())
+        }
+        Cmd::LogVerify { chain, pubkeys } => cmd_log_verify(&chain, &pubkeys),
     }
 }
 
 fn now_z() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn write_new_public_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("cannot create {} (refusing to overwrite): {e}", path.display()))?;
+    file.write_all(data).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn chain_numeric_entry_files(chain: &Path) -> Result<BTreeMap<u64, PathBuf>, String> {
+    if !chain.is_dir() {
+        return Err(format!("{} is not an attestation-chain directory", chain.display()));
+    }
+    let mut files = BTreeMap::new();
+    for item in fs::read_dir(chain).map_err(|e| format!("cannot read {}: {e}", chain.display()))? {
+        let path = item.map_err(|e| format!("cannot read chain directory entry: {e}"))?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(stem) = name.strip_suffix(".json") else { continue };
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let seq: u64 = stem.parse().map_err(|_| format!("chain entry filename {name} sequence overflows u64"))?;
+        if stem != core::release_log_file_stem(seq) {
+            return Err(format!(
+                "chain entry filename {name} is not canonical zero-padded form {}",
+                core::release_log_file_stem(seq)
+            ));
+        }
+        files.insert(seq, path);
+    }
+    Ok(files)
+}
+
+fn read_log_chain(chain: &Path) -> Result<Vec<(Vec<u8>, String)>, String> {
+    let files = chain_numeric_entry_files(chain)?;
+    if files.is_empty() {
+        return Err(format!("{} contains no attestation-chain entries", chain.display()));
+    }
+    let mut out = Vec::with_capacity(files.len());
+    for (seq, path) in files {
+        let bytes = fs::read(&path).map_err(|e| format!("cannot read chain entry {}: {e}", path.display()))?;
+        let proof_path = path.with_extension("osig");
+        let proof = fs::read_to_string(&proof_path)
+            .map_err(|e| format!("cannot read proof for chain entry {seq:06} at {}: {e}", proof_path.display()))?;
+        out.push((bytes, proof));
+    }
+    Ok(out)
+}
+
+fn load_pubkey_bundle(path: &Path) -> Result<core::NotaryPublicKeys, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read pubkey bundle {}: {e}", path.display()))?;
+    core::parse_pubkey_bundle(&text)
+}
+
+fn validate_log_event_document(event_type: &str, bytes: &[u8]) -> Result<(), String> {
+    if event_type == core::RELEASE_LOG_EVENT_GENESIS {
+        return Err("genesis entries are created only by log-genesis".into());
+    }
+    // Unknown future event types are opaque commitments: hash their exact
+    // bytes without assuming a UTF-8/JSON representation. Known v1 types are
+    // canonical JSON documents and are validated before chaining.
+    if matches!(
+        event_type,
+        core::RELEASE_LOG_EVENT_RELEASE
+            | core::RELEASE_LOG_EVENT_GRANT
+            | core::RELEASE_LOG_EVENT_REVOCATION
+            | core::RELEASE_LOG_EVENT_CONTINUITY
+    ) {
+        let text = std::str::from_utf8(bytes).map_err(|_| "event document is not UTF-8")?;
+        match event_type {
+            core::RELEASE_LOG_EVENT_RELEASE => {
+                core::release_manifest_from_json(text)?;
+            }
+            core::RELEASE_LOG_EVENT_GRANT => {
+                core::release_grant_from_json(text)?;
+            }
+            core::RELEASE_LOG_EVENT_REVOCATION => {
+                core::release_revocation_from_json(text)?;
+            }
+            core::RELEASE_LOG_EVENT_CONTINUITY => {
+                core::release_continuity_from_json(text)?;
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn event_time_claim_for(event_type: &str, bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    match event_type {
+        core::RELEASE_LOG_EVENT_RELEASE => core::release_manifest_from_json(text).ok().map(|d| d.released_at_utc),
+        core::RELEASE_LOG_EVENT_GRANT => core::release_grant_from_json(text).ok().map(|d| d.issued_at_utc),
+        core::RELEASE_LOG_EVENT_REVOCATION => {
+            core::release_revocation_from_json(text).ok().map(|d| d.revoked_at_utc)
+        }
+        core::RELEASE_LOG_EVENT_CONTINUITY => {
+            core::release_continuity_from_json(text).ok().map(|d| d.declared_at_utc)
+        }
+        _ => None,
+    }
+}
+
+fn append_log_entry(
+    chain: &Path,
+    event_type: &str,
+    event_bytes: &[u8],
+    event_time_claim: &str,
+    seed: &[u8; 32],
+) -> Result<(core::ReleaseLogEntry, String, PathBuf, PathBuf), String> {
+    if event_type == core::RELEASE_LOG_EVENT_GENESIS {
+        return Err("genesis entries are created only by log-genesis".into());
+    }
+    let stored = read_log_chain(chain)?;
+    let byte_refs: Vec<&[u8]> = stored.iter().map(|(bytes, _)| bytes.as_slice()).collect();
+    let entries = core::verify_release_log_chain_structure(&byte_refs)?;
+    let head = entries.last().ok_or("attestation chain is empty")?;
+    let signer_fp = core::release_key_fingerprint_from_seed(seed)?;
+
+    let event_hash = core::blake3_hex(event_bytes);
+    let entry = core::build_release_log_successor(head, event_type, &event_hash, event_time_claim, &signer_fp)?;
+    let json = core::release_log_entry_to_json(&entry)?;
+    let mut rng = rand::thread_rng();
+    let proof = core::sign_release_log_entry(json.as_bytes(), seed, &mut rng)?;
+    let stem = core::release_log_file_stem(entry.seq);
+    let entry_path = chain.join(format!("{stem}.json"));
+    let proof_path = chain.join(format!("{stem}.osig"));
+    // Write the proof first: an orphan proof is ignored, while an orphan entry
+    // would make the chain fail verification. Multi-file issuance still is not
+    // transactional; the ordering keeps interruption damage inspectable.
+    write_new_public_file(&proof_path, &proof)?;
+    write_new_public_file(&entry_path, json.as_bytes())?;
+    let entry_hash = core::blake3_hex(json.as_bytes());
+    Ok((entry, entry_hash, entry_path, proof_path))
+}
+
+fn cmd_log_genesis(
+    chain: &Path,
+    root_pubkey: &Path,
+    key: &Path,
+    passphrase_file: Option<&Path>,
+    at: Option<&str>,
+) -> Result<(), String> {
+    warn_if_legacy(key);
+    if chain.exists() {
+        if !chain.is_dir() {
+            return Err(format!("{} exists and is not a directory", chain.display()));
+        }
+        if !chain_numeric_entry_files(chain)?.is_empty() {
+            return Err("attestation chain already has entries — genesis cannot be rewritten".into());
+        }
+    } else {
+        fs::create_dir_all(chain).map_err(|e| format!("cannot create {}: {e}", chain.display()))?;
+    }
+
+    let bundle_text = fs::read_to_string(root_pubkey)
+        .map_err(|e| format!("cannot read root pubkey bundle: {e}"))?;
+    core::canonical_pubkey_bundle_bytes(&bundle_text)?;
+    let pks = core::parse_pubkey_bundle(&bundle_text)?;
+    let seed = load_seed_interactive(key, passphrase_file)?;
+    let seed_fp = core::release_key_fingerprint_from_seed(&seed)?;
+    let bundle_fp = core::release_key_fingerprint(&pks)?;
+    if seed_fp != bundle_fp {
+        return Err("root key does not match the public bundle — refusing genesis".into());
+    }
+
+    let time = at.map(str::to_string).unwrap_or_else(now_z);
+    let entry = core::build_release_log_genesis(&pks, &time)?;
+    let json = core::release_log_entry_to_json(&entry)?;
+    let mut rng = rand::thread_rng();
+    let proof = core::sign_release_log_entry(json.as_bytes(), &seed, &mut rng)?;
+    let entry_path = chain.join("000000.json");
+    let proof_path = chain.join("000000.osig");
+    write_new_public_file(&proof_path, &proof)?;
+    write_new_public_file(&entry_path, json.as_bytes())?;
+    let genesis_hash = core::blake3_hex(json.as_bytes());
+    println!("attestation-chain genesis created");
+    println!("  root_fp:  {seed_fp}");
+    println!("  genesis:  {genesis_hash}");
+    println!("  files:    {} (+ {})", entry_path.display(), proof_path.display());
+    println!("  embed the genesis hash in RELEASE-KEYS.md beside the root fingerprint.");
+    Ok(())
+}
+
+fn cmd_log_append(
+    chain: &Path,
+    event_type: &str,
+    event: &Path,
+    key: &Path,
+    passphrase_file: Option<&Path>,
+    at: Option<&str>,
+) -> Result<(), String> {
+    warn_if_legacy(key);
+    let event_bytes = fs::read(event).map_err(|e| format!("cannot read event document: {e}"))?;
+    validate_log_event_document(event_type, &event_bytes)?;
+    let seed = load_seed_interactive(key, passphrase_file)?;
+    let time = at
+        .map(str::to_string)
+        .or_else(|| event_time_claim_for(event_type, &event_bytes))
+        .unwrap_or_else(now_z);
+    let (entry, hash, entry_path, proof_path) =
+        append_log_entry(chain, event_type, &event_bytes, &time, &seed)?;
+    println!("attestation event appended");
+    println!("  seq:       {}", entry.seq);
+    println!("  type:      {}", entry.event_type);
+    println!("  event:     {}", entry.event_hash);
+    println!("  entry:     {hash}");
+    println!("  files:     {} (+ {})", entry_path.display(), proof_path.display());
+    Ok(())
+}
+
+fn cmd_log_verify(chain: &Path, pubkey_paths: &[PathBuf]) -> Result<(), String> {
+    let stored = read_log_chain(chain)?;
+    let refs: Vec<(&[u8], &str)> = stored
+        .iter()
+        .map(|(bytes, proof)| (bytes.as_slice(), proof.as_str()))
+        .collect();
+    let mut keyring = Vec::with_capacity(pubkey_paths.len());
+    for path in pubkey_paths {
+        keyring.push(load_pubkey_bundle(path)?);
+    }
+    let verdict = core::verify_release_log_chain(&refs, &keyring)?;
+    println!("OK");
+    println!("  entries:   {}", verdict.entry_count);
+    println!("  root_fp:   {}", verdict.root_key_fingerprint);
+    println!("  genesis:   {}", verdict.genesis_entry_hash);
+    println!("  head:      seq {} / {}", verdict.head_seq, verdict.head_entry_hash);
+    for (event_type, count) in &verdict.event_counts {
+        println!("  event:     {event_type} × {count}");
+    }
+    Ok(())
 }
 
 fn cmd_grant_issue(
@@ -495,6 +830,7 @@ fn cmd_grant_issue(
     key: &Path,
     passphrase_file: Option<&Path>,
     out: &Path,
+    log_chain: Option<PathBuf>,
 ) -> Result<(), String> {
     warn_if_legacy(key);
     let bundle_text = fs::read_to_string(op_pubkey)
@@ -515,6 +851,16 @@ fn cmd_grant_issue(
     fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     let proof_path = default_proof_path(out);
     fs::write(&proof_path, &proof).map_err(|e| format!("cannot write {}: {e}", proof_path.display()))?;
+    if let Some(chain) = log_chain.as_deref() {
+        let (entry, entry_hash, entry_path, _) = append_log_entry(
+            chain,
+            core::RELEASE_LOG_EVENT_GRANT,
+            json.as_bytes(),
+            &grant.issued_at_utc,
+            &seed,
+        )?;
+        println!("  log:       seq {} / {} ({})", entry.seq, entry_hash, entry_path.display());
+    }
     println!("grant issued for project `{project}`");
     println!("  grant_id:  {}", grant.grant_id);
     println!("  op_fp:     {op_fp}");
@@ -531,6 +877,7 @@ fn cmd_continuity_declare(
     key: &Path,
     passphrase_file: Option<&Path>,
     out: &Path,
+    log_chain: Option<PathBuf>,
 ) -> Result<(), String> {
     warn_if_legacy(key);
     let succ_text = fs::read_to_string(successor_pubkey)
@@ -555,6 +902,16 @@ fn cmd_continuity_declare(
     fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     let proof_path = default_proof_path(out);
     fs::write(&proof_path, &proof).map_err(|e| format!("cannot write {}: {e}", proof_path.display()))?;
+    if let Some(chain) = log_chain.as_deref() {
+        let (entry, entry_hash, entry_path, _) = append_log_entry(
+            chain,
+            core::RELEASE_LOG_EVENT_CONTINUITY,
+            json.as_bytes(),
+            &doc.declared_at_utc,
+            &seed,
+        )?;
+        println!("  log:       seq {} / {} ({})", entry.seq, entry_hash, entry_path.display());
+    }
     println!("continuity precommitment declared");
     println!("  successor: {succ_fp}");
     println!("  publish byte-exact alongside RELEASE-KEYS.md — an unprecommitted");
@@ -605,6 +962,7 @@ fn cmd_revoke_grant(
     key: &Path,
     passphrase_file: Option<&Path>,
     out: &Path,
+    log_chain: Option<PathBuf>,
 ) -> Result<(), String> {
     warn_if_legacy(key);
     let text = fs::read_to_string(grant).map_err(|e| format!("cannot read grant: {e}"))?;
@@ -621,6 +979,16 @@ fn cmd_revoke_grant(
     fs::write(out, &json).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     let proof_path = default_proof_path(out);
     fs::write(&proof_path, &proof).map_err(|e| format!("cannot write {}: {e}", proof_path.display()))?;
+    if let Some(chain) = log_chain.as_deref() {
+        let (entry, entry_hash, entry_path, _) = append_log_entry(
+            chain,
+            core::RELEASE_LOG_EVENT_REVOCATION,
+            json.as_bytes(),
+            &rev.revoked_at_utc,
+            &seed,
+        )?;
+        println!("  log:       seq {} / {} ({})", entry.seq, entry_hash, entry_path.display());
+    }
     println!("revocation issued for grant {}", g.grant_id);
     println!("  distribute byte-exact with the proof — verifiers fail closed on it.");
     Ok(())
@@ -1287,6 +1655,7 @@ fn cmd_release_sign(
     passphrase_file: Option<&Path>,
     out: Option<PathBuf>,
     grant: Option<PathBuf>,
+    log_chain: Option<PathBuf>,
 ) -> Result<(), String> {
     warn_if_legacy(key);
     let bytes = fs::read(manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
@@ -1303,6 +1672,18 @@ fn cmd_release_sign(
     };
     let out = out.unwrap_or_else(|| default_proof_path(manifest));
     fs::write(&out, &proof).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    if let Some(chain_dir) = log_chain.as_deref() {
+        let text = std::str::from_utf8(&bytes).map_err(|_| "release manifest is not UTF-8")?;
+        let parsed = core::release_manifest_from_json(text)?;
+        let (entry, entry_hash, entry_path, _) = append_log_entry(
+            chain_dir,
+            core::RELEASE_LOG_EVENT_RELEASE,
+            &bytes,
+            &parsed.released_at_utc,
+            &seed,
+        )?;
+        println!("  log:       seq {} / {} ({})", entry.seq, entry_hash, entry_path.display());
+    }
     println!("signed {} → {}", manifest.display(), out.display());
     println!("  publish the manifest and proof byte-exact — never reformat the JSON.");
     println!(
@@ -1321,6 +1702,9 @@ fn cmd_release_verify(
     grant: Option<PathBuf>,
     op_pubkey: Option<PathBuf>,
     revocations: Vec<PathBuf>,
+    require_log_entry: bool,
+    log_chain: Option<PathBuf>,
+    log_pubkey: Vec<PathBuf>,
 ) -> Result<(), String> {
     let bytes = fs::read(manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
     let proof_path = proof.unwrap_or_else(|| default_proof_path(manifest));
@@ -1329,9 +1713,9 @@ fn cmd_release_verify(
     let bundle_text = fs::read_to_string(pubkey)
         .map_err(|e| format!("cannot read pubkey bundle: {e}"))?;
     let pks = core::parse_pubkey_bundle(&bundle_text)?;
-    let verdict = if chain {
-        let grant_path = grant.ok_or("--chain requires --grant")?;
-        let op_pubkey_path = op_pubkey.ok_or("--chain requires --op-pubkey")?;
+    let (verdict, expected_log_signer) = if chain {
+        let grant_path = grant.as_ref().ok_or("--chain requires --grant")?;
+        let op_pubkey_path = op_pubkey.as_ref().ok_or("--chain requires --op-pubkey")?;
         let grant_bytes = fs::read(&grant_path).map_err(|e| format!("cannot read grant: {e}"))?;
         let grant_proof_path = default_proof_path(&grant_path);
         let grant_proof = fs::read_to_string(&grant_proof_path)
@@ -1353,17 +1737,50 @@ fn cmd_release_verify(
         )?;
         println!("  chain:     grant {} (expires {})", cv.grant_id, cv.grant_expires_at_utc);
         println!("  op_fp:     {}", cv.operational_key_fingerprint);
-        cv.release
+        let op_fp = cv.operational_key_fingerprint.clone();
+        (cv.release, op_fp)
     } else {
-        core::verify_release_manifest(&bytes, &proof_text, &pks)?
+        let direct = core::verify_release_manifest(&bytes, &proof_text, &pks)?;
+        let root_fp = direct.root_key_fingerprint.clone();
+        (direct, root_fp)
     };
-    println!("OK");
-    println!("  legs:      {}", verdict.legs.join(" + "));
-    println!("  project:   {} {} ({})", verdict.project, verdict.version, verdict.tag);
-    println!("  released:  {}", verdict.released_at_utc);
-    println!("  root_fp:   {}", verdict.root_key_fingerprint);
-    println!("  artifacts: {}", verdict.artifacts);
+    let mut log_line = None;
+    if require_log_entry {
+        let chain_dir = log_chain.unwrap_or_else(|| PathBuf::from("release-chain"));
+        let stored = read_log_chain(&chain_dir)?;
+        let refs: Vec<(&[u8], &str)> = stored
+            .iter()
+            .map(|(entry_bytes, entry_proof)| (entry_bytes.as_slice(), entry_proof.as_str()))
+            .collect();
+        let mut keyring = vec![pks.clone()];
+        if let Some(op_path) = op_pubkey.as_ref() {
+            keyring.push(load_pubkey_bundle(op_path)?);
+        }
+        for path in &log_pubkey {
+            keyring.push(load_pubkey_bundle(path)?);
+        }
+        let log_verdict = core::verify_release_log_chain(&refs, &keyring)?;
+        let event_hash = core::blake3_hex(&bytes);
+        let matches: Vec<&core::ReleaseLogEntry> = log_verdict
+            .log_entries
+            .iter()
+            .filter(|entry| entry.event_type == core::RELEASE_LOG_EVENT_RELEASE && entry.event_hash == event_hash)
+            .collect();
+        if matches.is_empty() {
+            return Err("release manifest hash is not present in the attestation chain".into());
+        }
+        let expected_signer = expected_log_signer.as_str();
+        let Some(entry) = matches
+            .iter()
+            .copied()
+            .find(|entry| entry.signer_fingerprint == expected_signer)
+        else {
+            return Err("attestation chain contains the release hash, but not signed by the verified release key".into());
+        };
+        log_line = Some(format!("  log:       release entry seq {} (chain head {})", entry.seq, log_verdict.head_seq));
+    }
 
+    let mut files_line = None;
     if let Some(dir) = files_root {
         let text = std::str::from_utf8(&bytes).map_err(|_| "manifest is not UTF-8")?;
         let parsed = core::release_manifest_from_json(text)?;
@@ -1387,16 +1804,40 @@ fn cmd_release_verify(
             println!("  local files: {drifted} DRIFTED, {missing} MISSING — do not trust this artifact set");
             exit(2);
         }
-        println!("  local files: all {} artifacts match the signed manifest", parsed.artifacts.len());
+        files_line = Some(format!("  local files: all {} artifacts match the signed manifest", parsed.artifacts.len()));
+    }
+
+    println!("OK");
+    println!("  legs:      {}", verdict.legs.join(" + "));
+    println!("  project:   {} {} ({})", verdict.project, verdict.version, verdict.tag);
+    println!("  released:  {}", verdict.released_at_utc);
+    println!("  root_fp:   {}", verdict.root_key_fingerprint);
+    println!("  artifacts: {}", verdict.artifacts);
+    if let Some(line) = log_line {
+        println!("{line}");
+    }
+    if let Some(line) = files_line {
+        println!("{line}");
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{default_proof_path, write_new_secret_file};
+    use super::*;
     use std::fs;
     use std::path::Path;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "origin-notary-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
 
     #[test]
     fn test_default_proof_path() {
@@ -1429,5 +1870,49 @@ mod tests {
         }
         assert!(write_new_secret_file(&path, b"overwrite").is_err());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn chain_numeric_entry_files_orders_and_rejects_noncanonical_names() {
+        let dir = unique_temp_dir("chain-scan");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("000002.json"), b"{}").unwrap();
+        fs::write(dir.join("000000.json"), b"{}").unwrap();
+        fs::write(dir.join("notes.json"), b"ignored").unwrap();
+        let files = chain_numeric_entry_files(&dir).unwrap();
+        let keys: Vec<u64> = files.keys().copied().collect();
+        assert_eq!(keys, vec![0, 2]);
+
+        fs::write(dir.join("1.json"), b"{}").unwrap();
+        let err = chain_numeric_entry_files(&dir).unwrap_err();
+        assert!(err.contains("zero-padded"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn event_time_claim_comes_from_canonical_event_documents() {
+        let manifest = core::build_release_manifest(
+            "origin-test",
+            "1.0.0",
+            "v1.0.0",
+            "2026-12-04T12:00:00Z",
+            &"a".repeat(64),
+            vec![core::ReleaseArtifact {
+                name: "artifact.bin".into(),
+                size: 1,
+                sha3: [0x11u8; 32],
+                blake3: [0x22u8; 32],
+            }],
+        )
+        .unwrap();
+        let json = core::release_manifest_to_json(&manifest).unwrap();
+        assert_eq!(
+            event_time_claim_for(core::RELEASE_LOG_EVENT_RELEASE, json.as_bytes()),
+            Some("2026-12-04T12:00:00Z".to_string())
+        );
+        assert!(validate_log_event_document(core::RELEASE_LOG_EVENT_RELEASE, json.as_bytes()).is_ok());
+        assert!(validate_log_event_document(core::RELEASE_LOG_EVENT_GRANT, json.as_bytes()).is_err());
+        assert!(validate_log_event_document("future-lane-event", b"opaque future bytes").is_ok());
+        assert!(validate_log_event_document("future-lane-event", &[0xff, 0x00, 0xfe]).is_ok());
     }
 }

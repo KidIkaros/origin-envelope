@@ -586,6 +586,42 @@ pub fn bundle_text_for_pinning(text: &str) -> String {
     text.trim().to_string()
 }
 
+/// Serialize a public-key bundle in canonical byte form. Key order is fixed,
+/// whitespace-free, and optional zero-lattice keys appear only when present.
+pub fn pubkey_bundle_canonical_json(pks: &NotaryPublicKeys) -> Result<String, String> {
+    let mut s = format!(
+        "{{\"format\":\"{PUBKEY_FORMAT}\",\"domain\":\"{NOTARY_DOMAIN}\",\"ed25519_pk\":\"{}\",\"falcon1024_pk\":\"{}\",\"slh_dsa_pk\":\"{}\"",
+        hex::encode(pks.ed25519_pk),
+        hex::encode(&pks.falcon_pk),
+        hex::encode(pks.slh_dsa_pk.as_bytes()),
+    );
+    if let Some(ed448_pk) = &pks.ed448_pk {
+        let _ = write!(s, ",\"ed448_pk\":\"{}\"", hex::encode(ed448_pk.to_bytes()));
+    }
+    if let Some(slh128s_pk) = &pks.slh_dsa_128s_pk {
+        let _ = write!(s, ",\"slh_dsa_128s_pk\":\"{}\"", hex::encode(slh128s_pk.as_bytes()));
+    }
+    s.push('}');
+    Ok(s)
+}
+
+/// Canonical bytes of a public-key bundle. Input must already be in canonical
+/// byte form (fixed key order, no whitespace, no unknown keys); reserialized or
+/// reformatted JSON is refused, matching the other v1 wire formats.
+pub fn canonical_pubkey_bundle_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("pubkey bundle is not valid JSON: {e}"))?;
+    if v["domain"] != NOTARY_DOMAIN {
+        return Err("pubkey bundle domain mismatch".into());
+    }
+    let pks = parse_pubkey_bundle(text)?;
+    let canonical = pubkey_bundle_canonical_json(&pks)?;
+    if canonical != text {
+        return Err("pubkey bundle is not in canonical byte form".into());
+    }
+    Ok(text.as_bytes().to_vec())
+}
+
 // ── Canonical release manifests ─────────────────────────────────────────
 
 /// One release artifact entry. Names are flat, portable archive member names:
@@ -2147,5 +2183,532 @@ mod continuity_tests {
         assert_eq!(parsed.successor_key_fingerprint, c.successor_key_fingerprint);
         assert!(release_continuity_from_json(&json.replace("\"note\"", " \"note\"")).is_err());
         assert!(release_continuity_from_json(&json.replace("\"format\"", "\"fmt\"")).is_err());
+    }
+}
+
+// ── Sovereign attestation fabric ─────────────────────────────────────────
+//
+// A signed append-only hash chain over authority events. The chain is not a
+// blockchain and not version control: exactly the key named by an entry could
+// have written that entry, and the hash linkage proves the order of those
+// attestations. Git distributes the files; the proofs are the evidence layer.
+// See note 25 for the ratified design.
+
+pub const RELEASE_LOG_ENTRY_FORMAT: &str = "origin-release-log-entry-v1";
+pub const RELEASE_LOG_ENTRY_CONTEXT: &str = "origin-release-log-entry-v1";
+pub const RELEASE_LOG_EVENT_GENESIS: &str = "genesis";
+pub const RELEASE_LOG_EVENT_GRANT: &str = "grant";
+pub const RELEASE_LOG_EVENT_RELEASE: &str = "release";
+pub const RELEASE_LOG_EVENT_REVOCATION: &str = "revocation";
+pub const RELEASE_LOG_EVENT_CONTINUITY: &str = "continuity";
+
+/// v1 registered event types. Unknown types are deliberately valid at the
+/// chain layer: future lanes can extend the registry without breaking mirrors.
+pub const RELEASE_LOG_EVENT_TYPES_V1: &[&str] = &[
+    RELEASE_LOG_EVENT_GENESIS,
+    RELEASE_LOG_EVENT_GRANT,
+    RELEASE_LOG_EVENT_RELEASE,
+    RELEASE_LOG_EVENT_REVOCATION,
+    RELEASE_LOG_EVENT_CONTINUITY,
+];
+
+/// BLAKE3 hex digest of arbitrary bytes. Attestation entries commit to event
+/// documents by this digest; the documents themselves stay out of the chain.
+pub fn blake3_hex(bytes: &[u8]) -> String {
+    let mut h = Blake3::new();
+    h.update(bytes);
+    hex::encode(h.finalize().as_bytes())
+}
+
+/// Canonical filename stem for a chain entry. Six digits keep the files
+/// lexicographically sortable while remaining human-readable (`000000.json`).
+pub fn release_log_file_stem(seq: u64) -> String {
+    format!("{seq:06}")
+}
+
+fn valid_hex64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// One canonical attestation-chain entry. Hash fields are lowercase hex.
+/// `event_time_claim` is explicitly a claim: sequence ordering is the real
+/// evidence, wall-clock time is informational.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseLogEntry {
+    pub seq: u64,
+    pub prev_hash: String,
+    pub event_type: String,
+    pub event_hash: String,
+    pub event_time_claim: String,
+    pub signer_fingerprint: String,
+}
+
+fn validate_release_log_entry(entry: &ReleaseLogEntry) -> Result<(), String> {
+    if entry.event_type.is_empty() {
+        return Err("log entry event_type must be non-empty".into());
+    }
+    if !valid_hex64(&entry.prev_hash) {
+        return Err("log entry prev_hash must be 64 lowercase hex characters".into());
+    }
+    if !valid_hex64(&entry.event_hash) {
+        return Err("log entry event_hash must be 64 lowercase hex characters".into());
+    }
+    if !valid_hex64(&entry.signer_fingerprint) {
+        return Err("log entry signer_fingerprint must be 64 lowercase hex characters".into());
+    }
+    if !valid_iso_utc(&entry.event_time_claim) {
+        return Err("log entry event_time_claim must be ISO UTC `YYYY-MM-DDTHH:MM:SSZ`".into());
+    }
+    Ok(())
+}
+
+/// Serialize an attestation entry in canonical frozen form.
+pub fn release_log_entry_to_json(entry: &ReleaseLogEntry) -> Result<String, String> {
+    validate_release_log_entry(entry)?;
+    Ok(format!(
+        "{{\"format\":\"{}\",\"seq\":{},\"prev_hash\":{},\"event_type\":{},\"event_hash\":{},\"event_time_claim\":{},\"signer_fingerprint\":{}}}",
+        RELEASE_LOG_ENTRY_FORMAT,
+        entry.seq,
+        json_str(&entry.prev_hash),
+        json_str(&entry.event_type),
+        json_str(&entry.event_hash),
+        json_str(&entry.event_time_claim),
+        json_str(&entry.signer_fingerprint),
+    ))
+}
+
+/// Parse and validate a canonical attestation entry. Non-canonical byte form,
+/// unknown fields, wrong key order, malformed hashes, and malformed time
+/// claims are all refused.
+pub fn release_log_entry_from_json(text: &str) -> Result<ReleaseLogEntry, String> {
+    let v: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("log entry is not valid JSON: {e}"))?;
+    if v["format"] != RELEASE_LOG_ENTRY_FORMAT {
+        return Err("log entry format tag mismatch".into());
+    }
+    let entry = ReleaseLogEntry {
+        seq: v["seq"].as_u64().ok_or("log entry missing seq")?,
+        prev_hash: v["prev_hash"].as_str().ok_or("log entry missing prev_hash")?.to_string(),
+        event_type: v["event_type"].as_str().ok_or("log entry missing event_type")?.to_string(),
+        event_hash: v["event_hash"].as_str().ok_or("log entry missing event_hash")?.to_string(),
+        event_time_claim: v["event_time_claim"]
+            .as_str()
+            .ok_or("log entry missing event_time_claim")?
+            .to_string(),
+        signer_fingerprint: v["signer_fingerprint"]
+            .as_str()
+            .ok_or("log entry missing signer_fingerprint")?
+            .to_string(),
+    };
+    let canonical = release_log_entry_to_json(&entry)?;
+    if canonical != text {
+        return Err("log entry is not in canonical byte form".into());
+    }
+    Ok(entry)
+}
+
+/// Construct and validate a log entry from already-formed fields.
+pub fn build_release_log_entry(
+    seq: u64,
+    prev_hash: &str,
+    event_type: &str,
+    event_hash: &str,
+    event_time_claim: &str,
+    signer_fingerprint: &str,
+) -> Result<ReleaseLogEntry, String> {
+    let entry = ReleaseLogEntry {
+        seq,
+        prev_hash: prev_hash.to_string(),
+        event_type: event_type.to_string(),
+        event_hash: event_hash.to_string(),
+        event_time_claim: event_time_claim.to_string(),
+        signer_fingerprint: signer_fingerprint.to_string(),
+    };
+    validate_release_log_entry(&entry)?;
+    Ok(entry)
+}
+
+/// Hash of a validated entry's canonical bytes.
+pub fn release_log_entry_hash(entry: &ReleaseLogEntry) -> Result<String, String> {
+    let json = release_log_entry_to_json(entry)?;
+    Ok(blake3_hex(json.as_bytes()))
+}
+
+/// Hash of canonical entry bytes exactly as they appear on disk.
+pub fn release_log_entry_hash_bytes(canonical_entry_bytes: &[u8]) -> String {
+    blake3_hex(canonical_entry_bytes)
+}
+
+/// Zero-lattice fingerprint of a notary public-key bundle. This fingerprint
+/// names both roots and operational keys inside the attestation chain.
+pub fn release_key_fingerprint(pks: &NotaryPublicKeys) -> Result<String, String> {
+    key_fingerprint_of(pks)
+}
+
+/// Zero-lattice fingerprint of the public keys derived from a seed.
+pub fn release_key_fingerprint_from_seed(seed: &[u8; 32]) -> Result<String, String> {
+    let (ed_pk, _) = ed448_keypair_from(seed)?;
+    let (slh_pk, _) = slh128s_keypair_from(seed)?;
+    Ok(release_root_fingerprint(&ed_pk, &slh_pk))
+}
+
+/// Build the genesis entry: seq 0, zero prev_hash, and an event commitment to
+/// the canonical root public-key bundle. The entry hash is the value embedded
+/// in RELEASE-KEYS.md as the chain's trust anchor.
+pub fn build_release_log_genesis(
+    root_pks: &NotaryPublicKeys,
+    event_time_claim: &str,
+) -> Result<ReleaseLogEntry, String> {
+    let signer_fingerprint = key_fingerprint_of(root_pks)?;
+    let bundle = pubkey_bundle_canonical_json(root_pks)?;
+    let event_hash = blake3_hex(bundle.as_bytes());
+    build_release_log_entry(
+        0,
+        &"0".repeat(64),
+        RELEASE_LOG_EVENT_GENESIS,
+        &event_hash,
+        event_time_claim,
+        &signer_fingerprint,
+    )
+}
+
+/// Build the successor entry after a validated chain head. `event_hash` must
+/// already be the BLAKE3 hex digest of the canonical event document bytes.
+pub fn build_release_log_successor(
+    head: &ReleaseLogEntry,
+    event_type: &str,
+    event_hash: &str,
+    event_time_claim: &str,
+    signer_fingerprint: &str,
+) -> Result<ReleaseLogEntry, String> {
+    let seq = head.seq.checked_add(1).ok_or("log sequence number overflow")?;
+    let prev_hash = release_log_entry_hash(head)?;
+    build_release_log_entry(seq, &prev_hash, event_type, event_hash, event_time_claim, signer_fingerprint)
+}
+
+/// Sign a canonical attestation entry. Fails closed unless the seed's
+/// zero-lattice fingerprint is the entry's declared signer fingerprint.
+pub fn sign_release_log_entry<R: rand::RngCore + rand::CryptoRng>(
+    entry_bytes: &[u8],
+    seed: &[u8; 32],
+    rng: &mut R,
+) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(entry_bytes).map_err(|_| "log entry is not UTF-8")?;
+    let entry = release_log_entry_from_json(text)?;
+    if release_key_fingerprint_from_seed(seed)? != entry.signer_fingerprint {
+        return Err("signing key does not match log entry signer_fingerprint — refusing to sign".into());
+    }
+    sign_canonical_doc(entry_bytes, seed, RELEASE_LOG_ENTRY_CONTEXT.as_bytes(), rng)
+}
+
+/// Verify one canonical attestation entry against the public keys of its
+/// declared signer. This validates self-authentication only; chain linkage is
+/// verified by `verify_release_log_chain`.
+pub fn verify_release_log_entry(
+    entry_bytes: &[u8],
+    proof_armored: &str,
+    pks: &NotaryPublicKeys,
+) -> Result<ReleaseLogEntry, String> {
+    let text = std::str::from_utf8(entry_bytes).map_err(|_| "log entry is not UTF-8")?;
+    let entry = release_log_entry_from_json(text)?;
+    if key_fingerprint_of(pks)? != entry.signer_fingerprint {
+        return Err("SIGNER KEY MISMATCH: pubkey bundle does not match log entry signer_fingerprint".into());
+    }
+    verify_release_proof_ctx(
+        &mut &*entry_bytes,
+        proof_armored,
+        pks,
+        RELEASE_LOG_ENTRY_CONTEXT.as_bytes(),
+    )?;
+    Ok(entry)
+}
+
+/// Validate the non-cryptographic chain invariant over canonical entry bytes:
+/// contiguous sequence numbers, prev_hash linkage, exactly one genesis at seq
+/// 0, and no later genesis entries. Unknown non-genesis event types are
+/// preserved by construction.
+pub fn verify_release_log_chain_structure(entry_bytes: &[&[u8]]) -> Result<Vec<ReleaseLogEntry>, String> {
+    if entry_bytes.is_empty() {
+        return Err("attestation chain is empty".into());
+    }
+    let mut entries = Vec::with_capacity(entry_bytes.len());
+    let mut expected_prev = "0".repeat(64);
+    for (index, bytes) in entry_bytes.iter().enumerate() {
+        let expected_seq = u64::try_from(index).map_err(|_| "chain length exceeds u64")?;
+        let text = std::str::from_utf8(bytes).map_err(|_| format!("log entry {expected_seq} is not UTF-8"))?;
+        let entry = release_log_entry_from_json(text)
+            .map_err(|e| format!("log entry {expected_seq}: {e}"))?;
+        if entry.seq != expected_seq {
+            return Err(format!(
+                "log entry sequence mismatch: expected {expected_seq}, found {}",
+                entry.seq
+            ));
+        }
+        if entry.prev_hash != expected_prev {
+            return Err(format!("log entry {expected_seq} prev_hash linkage mismatch"));
+        }
+        if expected_seq == 0 && entry.event_type != RELEASE_LOG_EVENT_GENESIS {
+            return Err("attestation chain must begin with a genesis entry".into());
+        }
+        if expected_seq != 0 && entry.event_type == RELEASE_LOG_EVENT_GENESIS {
+            return Err(format!("genesis event repeated at log entry {expected_seq}"));
+        }
+        expected_prev = release_log_entry_hash_bytes(bytes);
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// What successful attestation-chain verification reports.
+#[derive(Debug, Clone)]
+pub struct ReleaseLogChainVerdict {
+    pub entry_count: usize,
+    pub genesis_entry_hash: String,
+    pub head_seq: u64,
+    pub head_entry_hash: String,
+    pub root_key_fingerprint: String,
+    pub event_counts: BTreeMap<String, usize>,
+    pub signer_counts: BTreeMap<String, usize>,
+    pub log_entries: Vec<ReleaseLogEntry>,
+}
+
+/// Verify a complete attestation chain against a keyring of trusted public
+/// bundles. Every entry must be signed by the key its `signer_fingerprint`
+/// names, and genesis must commit to the canonical public bundle of the
+/// genesis signer.
+///
+/// This deliberately does not interpret event payloads or signer roles: the
+/// chain proves who attested to which event hash in what order. Semantic
+/// checks (grant scope, windows, artifact digests, root succession) remain in
+/// `release-verify` and consumer policy.
+pub fn verify_release_log_chain(
+    entries: &[(&[u8], &str)],
+    keyring: &[NotaryPublicKeys],
+) -> Result<ReleaseLogChainVerdict, String> {
+    if keyring.is_empty() {
+        return Err("attestation-chain verification requires at least one public-key bundle".into());
+    }
+    let byte_refs: Vec<&[u8]> = entries.iter().map(|(bytes, _)| *bytes).collect();
+    let parsed = verify_release_log_chain_structure(&byte_refs)?;
+
+    let mut keys: Vec<(String, &NotaryPublicKeys, String)> = Vec::with_capacity(keyring.len());
+    for (index, pks) in keyring.iter().enumerate() {
+        let fp = key_fingerprint_of(pks).map_err(|e| format!("keyring entry {index}: {e}"))?;
+        let canonical = pubkey_bundle_canonical_json(pks)?;
+        keys.push((fp, pks, canonical));
+    }
+
+    let root_fp = parsed[0].signer_fingerprint.clone();
+    let mut event_counts = BTreeMap::new();
+    let mut signer_counts = BTreeMap::new();
+    for (index, entry) in parsed.iter().enumerate() {
+        let (bytes, proof) = entries[index];
+        let Some((_, signer_pks, signer_bundle)) =
+            keys.iter().find(|(fp, _, _)| fp == &entry.signer_fingerprint)
+        else {
+            return Err(format!(
+                "log entry {index} signer {} is not in the supplied keyring",
+                entry.signer_fingerprint
+            ));
+        };
+        verify_release_log_entry(bytes, proof, signer_pks)
+            .map_err(|e| format!("log entry {index}: {e}"))?;
+        if index == 0 {
+            let expected_genesis_event_hash = blake3_hex(signer_bundle.as_bytes());
+            if entry.event_hash != expected_genesis_event_hash {
+                return Err("genesis entry does not commit to the canonical root public-key bundle".into());
+            }
+        }
+        *event_counts.entry(entry.event_type.clone()).or_insert(0) += 1;
+        *signer_counts.entry(entry.signer_fingerprint.clone()).or_insert(0) += 1;
+    }
+
+    let genesis_entry_hash = release_log_entry_hash_bytes(entries[0].0);
+    let (head_bytes, _) = entries[entries.len() - 1];
+    let head_entry_hash = release_log_entry_hash_bytes(head_bytes);
+    Ok(ReleaseLogChainVerdict {
+        entry_count: parsed.len(),
+        genesis_entry_hash,
+        head_seq: parsed[parsed.len() - 1].seq,
+        head_entry_hash,
+        root_key_fingerprint: root_fp,
+        event_counts,
+        signer_counts,
+        log_entries: parsed,
+    })
+}
+
+#[cfg(test)]
+mod release_log_tests {
+    use super::*;
+
+    fn hex64(byte: u8) -> String {
+        hex::encode([byte; 32])
+    }
+
+    fn genesis_entry() -> ReleaseLogEntry {
+        build_release_log_entry(
+            0,
+            &"0".repeat(64),
+            RELEASE_LOG_EVENT_GENESIS,
+            &hex64(0xab),
+            "2026-12-04T00:00:00Z",
+            &hex64(0x22),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn log_entry_canonical_roundtrip_and_rejection() {
+        let entry = genesis_entry();
+        let json = release_log_entry_to_json(&entry).unwrap();
+        assert!(!json.contains(": ") && !json.contains(", "), "no structural whitespace");
+        assert_eq!(release_log_entry_from_json(&json).unwrap(), entry);
+        assert!(release_log_entry_from_json(&json.replace("{\"format\"", "{ \"format\"")).is_err());
+        assert!(release_log_entry_from_json(&json.replace("\"seq\":0", "\"seq\":00")).is_err());
+        assert!(release_log_entry_from_json(&json.replace("\"event_type\"", "\"eventType\"")).is_err());
+        let uppercase = json.replace(&hex64(0xab), &hex64(0xab).to_uppercase());
+        assert!(release_log_entry_from_json(&uppercase).is_err());
+    }
+
+    #[test]
+    fn log_entry_validation_rejects_bad_time_and_empty_type() {
+        assert!(build_release_log_entry(
+            0, &"0".repeat(64), "", &hex64(1), "2026-12-04T00:00:00Z", &hex64(2),
+        ).is_err());
+        assert!(build_release_log_entry(
+            0, &"0".repeat(64), "genesis", &hex64(1), "2026-12-04T00:00:00+00:00", &hex64(2),
+        ).is_err());
+    }
+
+    #[test]
+    fn chain_structure_links_entries_and_preserves_unknown_types() {
+        let genesis = genesis_entry();
+        let genesis_json = release_log_entry_to_json(&genesis).unwrap();
+        let release = build_release_log_successor(
+            &genesis,
+            RELEASE_LOG_EVENT_RELEASE,
+            &hex64(0x33),
+            "2026-12-04T00:01:00Z",
+            &hex64(0x44),
+        )
+        .unwrap();
+        let release_json = release_log_entry_to_json(&release).unwrap();
+        let unknown = build_release_log_successor(
+            &release,
+            "future-lane-event",
+            &hex64(0x55),
+            "2026-12-04T00:02:00Z",
+            &hex64(0x44),
+        )
+        .unwrap();
+        let unknown_json = release_log_entry_to_json(&unknown).unwrap();
+        let chain = [genesis_json.as_bytes(), release_json.as_bytes(), unknown_json.as_bytes()];
+        let parsed = verify_release_log_chain_structure(&chain).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[2].event_type, "future-lane-event");
+    }
+
+    #[test]
+    fn chain_structure_fails_closed_on_ordering_tampering() {
+        let genesis = genesis_entry();
+        let genesis_json = release_log_entry_to_json(&genesis).unwrap();
+        let release = build_release_log_successor(
+            &genesis,
+            RELEASE_LOG_EVENT_RELEASE,
+            &hex64(0x33),
+            "2026-12-04T00:01:00Z",
+            &hex64(0x44),
+        )
+        .unwrap();
+        let release_json = release_log_entry_to_json(&release).unwrap();
+
+        let mut wrong_seq = release.clone();
+        wrong_seq.seq = 7;
+        let wrong_seq_json = release_log_entry_to_json(&wrong_seq).unwrap();
+        assert!(verify_release_log_chain_structure(&[genesis_json.as_bytes(), wrong_seq_json.as_bytes()]).is_err());
+
+        let mut wrong_prev = release.clone();
+        wrong_prev.prev_hash = hex64(0x99);
+        let wrong_prev_json = release_log_entry_to_json(&wrong_prev).unwrap();
+        assert!(verify_release_log_chain_structure(&[genesis_json.as_bytes(), wrong_prev_json.as_bytes()]).is_err());
+        assert!(verify_release_log_chain_structure(&[release_json.as_bytes()]).is_err());
+    }
+
+    #[test]
+    fn pubkey_bundle_canonical_bytes_are_strict() {
+        let bundle = pubkey_bundle_json(&[0x42u8; 32]).unwrap();
+        let canonical = canonical_pubkey_bundle_bytes(&bundle).unwrap();
+        assert_eq!(canonical, bundle.as_bytes());
+        let value: serde_json::Value = serde_json::from_str(&bundle).unwrap();
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        assert!(canonical_pubkey_bundle_bytes(&pretty).is_err());
+        assert!(canonical_pubkey_bundle_bytes(&format!("{bundle}\n")).is_err());
+    }
+
+    /// Full cryptographic chain roundtrip — slow (SLH-DSA), run release-mode.
+    #[test]
+    #[ignore = "debug-profile SLH-DSA-128s signing is minutes-scale; run in release mode"]
+    fn release_log_chain_roundtrip_release_mode() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::from_seed([0x71u8; 32]);
+        let root_seed = [0x42u8; 32];
+        let op_seed = [0x77u8; 32];
+        let root_pks = parse_pubkey_bundle(&pubkey_bundle_json(&root_seed).unwrap()).unwrap();
+        let op_pks = parse_pubkey_bundle(&pubkey_bundle_json(&op_seed).unwrap()).unwrap();
+        let root_fp = key_fingerprint_of(&root_pks).unwrap();
+        let op_fp = key_fingerprint_of(&op_pks).unwrap();
+
+        let genesis = build_release_log_genesis(&root_pks, "2026-12-04T00:00:00Z").unwrap();
+        let genesis_json = release_log_entry_to_json(&genesis).unwrap();
+        let genesis_proof = String::from_utf8(
+            sign_release_log_entry(genesis_json.as_bytes(), &root_seed, &mut rng).unwrap(),
+        )
+        .unwrap();
+
+        let grant = build_release_log_successor(
+            &genesis,
+            RELEASE_LOG_EVENT_GRANT,
+            &blake3_hex(b"grant-event"),
+            "2026-12-04T00:01:00Z",
+            &root_fp,
+        )
+        .unwrap();
+        let grant_json = release_log_entry_to_json(&grant).unwrap();
+        let grant_proof = String::from_utf8(
+            sign_release_log_entry(grant_json.as_bytes(), &root_seed, &mut rng).unwrap(),
+        )
+        .unwrap();
+
+        let release = build_release_log_successor(
+            &grant,
+            RELEASE_LOG_EVENT_RELEASE,
+            &blake3_hex(b"release-event"),
+            "2026-12-04T00:02:00Z",
+            &op_fp,
+        )
+        .unwrap();
+        let release_json = release_log_entry_to_json(&release).unwrap();
+        let release_proof = String::from_utf8(
+            sign_release_log_entry(release_json.as_bytes(), &op_seed, &mut rng).unwrap(),
+        )
+        .unwrap();
+
+        let chain = [
+            (genesis_json.as_bytes(), genesis_proof.as_str()),
+            (grant_json.as_bytes(), grant_proof.as_str()),
+            (release_json.as_bytes(), release_proof.as_str()),
+        ];
+        let keyring = [root_pks.clone(), op_pks.clone()];
+        let verdict = verify_release_log_chain(&chain, &keyring).unwrap();
+        assert_eq!(verdict.entry_count, 3);
+        assert_eq!(verdict.head_seq, 2);
+        assert_eq!(verdict.event_counts[RELEASE_LOG_EVENT_RELEASE], 1);
+        assert_eq!(verdict.signer_counts[&op_fp], 1);
+
+        // Missing the operational key makes the stream unverifiable.
+        let root_only = [root_pks.clone()];
+        assert!(verify_release_log_chain(&chain, &root_only).is_err());
     }
 }
