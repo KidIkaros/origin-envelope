@@ -34,3 +34,4 @@ Commits stay unpushed unless the user explicitly says otherwise.
 `docs/ROADMAP.md` has a pre-existing unrelated modification — do not sweep it
 into unrelated commits.
 - The release-root ceremony also exists in Origin Shield: Release Root tab → `/api/release/*` (see `crates/origin-shield/src/api_release.rs`). Same blobs and formats as the CLI; `sign` is Presence-gated.
+- Two-tier signing core+CLI+Shield-API done and rehearsed (note 24 §14). Next-session opening move: implement the attestation fabric per **note 25** in the Post-RSA Architecture vault (ratified spec — hash chain, two lanes, genesis at root birth). Then real ceremony + release train.
