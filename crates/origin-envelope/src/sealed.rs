@@ -25,12 +25,13 @@ use origin_crypto_sdk::kem::hybrid::{
 };
 use origin_crypto_sdk::pqc::hqc::CT_SIZE as HQC_CT_SIZE;
 use origin_crypto_sdk::pqc::ntru_prime::Ciphertext as NtruCiphertext;
+use origin_crypto_sdk::pqc::ed448;
 use origin_crypto_sdk::pqc::slhdsa::{self, SlhDsa128sPublicKey};
-use origin_crypto_sdk::signing::hybrid::Ed25519Falcon1024;
+use origin_crypto_sdk::signing::hybrid::{Ed25519Falcon1024, Ed448SlhDsa128s};
 use origin_policy::{
     TrustPolicy as PolicyEngine, TrustVerdict, VerificationClaim, SUITE_AEAD_CHACHA20_BLAKE3,
     SUITE_KEM_X25519_SNTRUP761, SUITE_KEM_X25519_SNTRUP761_HQC128, SUITE_SIG_ED25519_FALCON1024,
-    SUITE_SIG_SLH_DSA_128F, SUITE_SIG_SLH_DSA_128S,
+    SUITE_SIG_ED448_SLH_DSA_128S, SUITE_SIG_SLH_DSA_128F, SUITE_SIG_SLH_DSA_128S,
 };
 use rand::{CryptoRng, RngCore};
 use sha3::{Digest as _, Sha3_256};
@@ -168,6 +169,8 @@ pub enum ArchivalSignerKey<'a> {
     Slh128f(&'a slhdsa::SlhDsaPrivateKey),
     /// `SLH-DSA-SHAKE-128s` (7,856-byte signature, compact wire output).
     Slh128s(&'a slhdsa::SlhDsa128sPrivateKey),
+    /// `Ed448 + SLH-DSA-SHAKE-128s` zero-lattice hybrid (fixed 7,970-byte output).
+    Ed448Slh128s(&'a ed448::SigningKey, &'a slhdsa::SlhDsa128sPrivateKey),
 }
 
 /// Optional sender `SLH-DSA` verification key matching [`ArchivalSignerKey`].
@@ -177,6 +180,8 @@ pub enum ArchivalVerifierKey {
     Slh128f(slhdsa::SlhDsaPublicKey),
     /// `SLH-DSA-SHAKE-128s` public key.
     Slh128s(SlhDsa128sPublicKey),
+    /// `Ed448 + SLH-DSA-SHAKE-128s` zero-lattice hybrid public keys.
+    Ed448Slh128s(ed448::VerifyingKey, SlhDsa128sPublicKey),
 }
 
 /// Pinned sender public keys accepted when opening a signed [`SealedPayload`].
@@ -430,6 +435,11 @@ pub fn seal<R: RngCore + CryptoRng>(
                         let sig = slhdsa::sign_128s_hedged(&sig_msg, sk, rng)
                             .map_err(|e| EnvelopeError::Signing(format!("slh-128s sign: {e:?}")))?;
                         legs.push((SUITE_SIG_SLH_DSA_128S, sig));
+                    }
+                    ArchivalSignerKey::Ed448Slh128s(ed_sk, slh_sk) => {
+                        let sig = Ed448SlhDsa128s::try_sign_hedged(ed_sk, slh_sk, &sig_msg, rng)
+                            .map_err(|e| EnvelopeError::Signing(format!("ed448-slh-128s sign: {e:?}")))?;
+                        legs.push((SUITE_SIG_ED448_SLH_DSA_128S, sig.to_bytes().to_vec()));
                     }
                 }
             }
@@ -1006,6 +1016,14 @@ fn verify_sealed_leg(
             }
             _ => false,
         },
+        SUITE_SIG_ED448_SLH_DSA_128S => match &sender_pks.archival_pk {
+            Some(ArchivalVerifierKey::Ed448Slh128s(ed_pk, slh_pk)) => {
+                Ed448SlhDsa128s::from_bytes(sig)
+                    .ok()
+                    .is_some_and(|hybrid| Ed448SlhDsa128s::verify(ed_pk, slh_pk, sig_msg, &hybrid).is_ok())
+            }
+            _ => false,
+        },
         _ => return Err(EnvelopeError::PolicyRefused(
             origin_policy::PolicyViolation::UnsupportedAlgorithm(suite),
         )),
@@ -1015,6 +1033,7 @@ fn verify_sealed_leg(
     }
     Ok(match suite {
         SUITE_SIG_ED25519_FALCON1024 => LegVerdict::Ed25519Falcon1024,
+        SUITE_SIG_ED448_SLH_DSA_128S => LegVerdict::Ed448SlhDsa128s,
         _ => LegVerdict::SlhDsa,
     })
 }
@@ -1292,6 +1311,62 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    fn ed448_test_key(tag: u8) -> ed448::SigningKey {
+        let mut bytes = [0u8; 57];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = tag ^ (i as u8);
+        }
+        ed448::SigningKey::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    #[ignore = "debug-profile hedged SLH-DSA-128s signing is minutes-scale; the detached zero-lattice path is covered in fast tests"]
+    fn seal_open_with_zero_lattice_archival_sender_leg() {
+        let (pk, sk) = keypair_0001(31);
+        let sender_id = SigningIdentity::from_seed(&[32u8; 32], "seal-zero-lattice").unwrap();
+        let ed_sk = ed448_test_key(0x33);
+        let (slh_pk, slh_sk) = slhdsa::generate_keypair_128s_from_seed(&[34u8; 32]).unwrap();
+        let expected_sender = SealedSenderKeys::from_identity(&sender_id).with_archival(
+            ArchivalVerifierKey::Ed448Slh128s(ed_sk.verifying_key(), slh_pk),
+        );
+
+        let plaintext = b"sealed payload with zero-lattice archival sender proof";
+        let mut sealed = Vec::new();
+        seal(
+            &mut std::io::Cursor::new(plaintext),
+            &mut sealed,
+            &[pk],
+            Some((&sender_id, Some(ArchivalSignerKey::Ed448Slh128s(&ed_sk, &slh_sk)))),
+            &mut rng(35),
+            &SealOptions { armor: false, ..Default::default() },
+        )
+        .unwrap();
+
+        let info = crate::inspect(&sealed).unwrap();
+        assert_eq!(
+            info.signature_suites,
+            vec![SUITE_SIG_ED25519_FALCON1024, SUITE_SIG_ED448_SLH_DSA_128S]
+        );
+
+        let mut out = Vec::new();
+        let md = open(
+            &mut std::io::Cursor::new(&sealed),
+            &mut out,
+            &sk,
+            None,
+            Some(&expected_sender),
+            &PolicyEngine::tier_a_hybrid(),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(out, plaintext);
+        assert!(md.sender_verified);
+        assert_eq!(
+            md.sender_legs,
+            vec![LegVerdict::Ed25519Falcon1024, LegVerdict::Ed448SlhDsa128s]
+        );
     }
 
     proptest! {

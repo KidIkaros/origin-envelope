@@ -31,7 +31,9 @@ use std::io::Read;
 
 use blake3::Hasher as Blake3Hasher;
 use origin_crypto_sdk::pqc::slhdsa;
-use origin_crypto_sdk::signing::hybrid::{Ed25519Falcon1024, HybridSigningKeyBundle};
+use origin_crypto_sdk::signing::hybrid::{
+    Ed25519Falcon1024, Ed448SlhDsa128s, HybridSigningKeyBundle,
+};
 use sha3::{Digest as _, Sha3_256};
 
 pub mod sealed;
@@ -50,6 +52,8 @@ pub const SUITE_ED25519_FALCON1024: u16 = 0x0501;
 pub const SUITE_SLH_DSA: u16 = 0x0405;
 /// Compact SLH-DSA hash-based leg (AlgorithmId 0x0407; SHAKE128s parameters).
 pub const SUITE_SLH_DSA_128S: u16 = 0x0407;
+/// Ed448 + SLH-DSA-SHAKE-128s zero-lattice hybrid leg (AlgorithmId 0x0507).
+pub const SUITE_ED448_SLH_DSA_128S: u16 = 0x0507;
 
 const SIGNING_LABEL: &[u8] = b"origin-envelope-detached-proof-v1";
 const ARMOR_BEGIN: &str = "-----BEGIN ORIGIN ENVELOPE-----";
@@ -141,7 +145,11 @@ pub enum TrustPolicy {
 impl TrustPolicy {
     fn evaluate(&self, suites: &[u16]) -> Result<(), PolicyViolation> {
         for &s in suites {
-            if s != SUITE_ED25519_FALCON1024 && s != SUITE_SLH_DSA && s != SUITE_SLH_DSA_128S {
+            if s != SUITE_ED25519_FALCON1024
+                && s != SUITE_SLH_DSA
+                && s != SUITE_SLH_DSA_128S
+                && s != SUITE_ED448_SLH_DSA_128S
+            {
                 // Fail closed on anything this build does not know.
                 return Err(PolicyViolation::UnsupportedAlgorithm(s));
             }
@@ -149,6 +157,7 @@ impl TrustPolicy {
         if *self == TrustPolicy::ArchivalRoot
             && !suites.contains(&SUITE_SLH_DSA)
             && !suites.contains(&SUITE_SLH_DSA_128S)
+            && !suites.contains(&SUITE_ED448_SLH_DSA_128S)
         {
             return Err(PolicyViolation::MissingRequiredFamily);
         }
@@ -217,6 +226,7 @@ impl SignerPublicKeys {
 pub enum LegVerdict {
     Ed25519Falcon1024,
     SlhDsa,
+    Ed448SlhDsa128s,
 }
 
 impl LegVerdict {
@@ -224,6 +234,7 @@ impl LegVerdict {
         match self {
             Self::Ed25519Falcon1024 => SUITE_ED25519_FALCON1024,
             Self::SlhDsa => SUITE_SLH_DSA,
+            Self::Ed448SlhDsa128s => SUITE_ED448_SLH_DSA_128S,
         }
     }
 
@@ -231,6 +242,7 @@ impl LegVerdict {
         match self {
             Self::Ed25519Falcon1024 => "Ed25519+Falcon-1024 (hybrid)",
             Self::SlhDsa => "SLH-DSA SHAKE128f (hash-based)",
+            Self::Ed448SlhDsa128s => "Ed448+SLH-DSA-SHAKE-128s (zero-lattice)",
         }
     }
 }
@@ -357,7 +369,22 @@ pub fn sign_detached_archival(
     context: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>, EnvelopeError> {
-    sign_detached_inner(payload, identity, archival, context, armor)
+    sign_detached_inner::<rand::rngs::StdRng>(payload, identity, archival, context, armor, None)
+}
+
+/// Produce a detached proof like [`sign_detached_archival`], but use hedged
+/// signing for the zero-lattice leg. High-value root artifacts should prefer
+/// this entry point: the SLH-DSA leg receives fresh randomness rather than
+/// relying only on deterministic signing.
+pub fn sign_detached_archival_hedged<R: rand::RngCore + rand::CryptoRng>(
+    payload: &mut impl Read,
+    identity: &SigningIdentity,
+    archival: Option<ArchivalSignerKey<'_>>,
+    context: &[u8],
+    armor: bool,
+    rng: &mut R,
+) -> Result<Vec<u8>, EnvelopeError> {
+    sign_detached_inner(payload, identity, archival, context, armor, Some(rng))
 }
 
 pub fn sign_detached(
@@ -367,21 +394,23 @@ pub fn sign_detached(
     context: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>, EnvelopeError> {
-    sign_detached_inner(
+    sign_detached_inner::<rand::rngs::StdRng>(
         payload,
         identity,
         slh_root.map(ArchivalSignerKey::Slh128f),
         context,
         armor,
+        None,
     )
 }
 
-fn sign_detached_inner(
+fn sign_detached_inner<R: rand::RngCore + rand::CryptoRng>(
     payload: &mut impl Read,
     identity: &SigningIdentity,
     archival: Option<ArchivalSignerKey<'_>>,
     context: &[u8],
     armor: bool,
+    rng: Option<&mut R>,
 ) -> Result<Vec<u8>, EnvelopeError> {
     if context.len() > MAX_CONTEXT_BYTES {
         return Err(EnvelopeError::Signing("context exceeds 64 KiB".into()));
@@ -419,6 +448,15 @@ fn sign_detached_inner(
                 let sig = slhdsa::sign_128s(&msg, sk)
                     .map_err(|e| EnvelopeError::Signing(format!("slh-dsa-128s sign: {e:?}")))?;
                 legs.push((SUITE_SLH_DSA_128S, sig));
+            }
+            ArchivalSignerKey::Ed448Slh128s(ed_sk, slh_sk) => {
+                let sig = match rng {
+                    Some(rng) => Ed448SlhDsa128s::try_sign_hedged(ed_sk, slh_sk, &msg, rng)
+                        .map_err(|e| EnvelopeError::Signing(format!("ed448-slh-dsa-128s hedged sign: {e:?}")))?,
+                    None => Ed448SlhDsa128s::try_sign(ed_sk, slh_sk, &msg)
+                        .map_err(|e| EnvelopeError::Signing(format!("ed448-slh-dsa-128s sign: {e:?}")))?,
+                };
+                legs.push((SUITE_ED448_SLH_DSA_128S, sig.to_bytes().to_vec()));
             }
         }
     }
@@ -612,6 +650,14 @@ pub fn verify_detached_with_archival(
                 Some(ArchivalVerifierKey::Slh128s(pk)) => slhdsa::verify_128s(&msg, sig, pk).is_ok(),
                 _ => false,
             },
+            SUITE_ED448_SLH_DSA_128S => match &expected.archival_pk {
+                Some(ArchivalVerifierKey::Ed448Slh128s(ed_pk, slh_pk)) => {
+                    Ed448SlhDsa128s::from_bytes(sig)
+                        .ok()
+                        .is_some_and(|hybrid| Ed448SlhDsa128s::verify(ed_pk, slh_pk, &msg, &hybrid).is_ok())
+                }
+                _ => false,
+            },
             _ => false,
         };
         if !ok {
@@ -619,6 +665,7 @@ pub fn verify_detached_with_archival(
         }
         legs.push(match suite {
             SUITE_ED25519_FALCON1024 => LegVerdict::Ed25519Falcon1024,
+            SUITE_ED448_SLH_DSA_128S => LegVerdict::Ed448SlhDsa128s,
             _ => LegVerdict::SlhDsa,
         });
     }
@@ -918,6 +965,101 @@ mod tests {
             md.legs,
             vec![LegVerdict::Ed25519Falcon1024, LegVerdict::SlhDsa]
         );
+    }
+
+    fn ed448_test_key(tag: u8) -> origin_crypto_sdk::pqc::ed448::SigningKey {
+        let mut bytes = [0u8; 57];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = tag ^ (i as u8);
+        }
+        origin_crypto_sdk::pqc::ed448::SigningKey::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn zero_lattice_detached_roundtrip_exact_leg_and_verdict() {
+        let id = identity();
+        let ed_sk = ed448_test_key(0x42);
+        let (slh_pk, slh_sk) = slhdsa::generate_keypair_128s_from_seed(&[0x43u8; 32]).unwrap();
+        let pks = SealedSenderKeys::from_identity(&id).with_archival(
+            ArchivalVerifierKey::Ed448Slh128s(ed_sk.verifying_key(), slh_pk),
+        );
+        let proof = sign_detached_archival(
+            &mut payload(b"release-manifest"),
+            &id,
+            Some(ArchivalSignerKey::Ed448Slh128s(&ed_sk, &slh_sk)),
+            b"release-v0.12.0",
+            false,
+        )
+        .unwrap();
+
+        // Wire shape: leg two is suite 0x0507 with the fixed 7,970-byte hybrid body.
+        assert_eq!(proof[6], 2);
+        let first_len = u32::from_be_bytes([proof[10], proof[11], proof[12], proof[13]]) as usize;
+        let second = 8 + 6 + first_len;
+        assert_eq!(u16::from_be_bytes([proof[second], proof[second + 1]]), 0x0507);
+        let second_len = u32::from_be_bytes([
+            proof[second + 2],
+            proof[second + 3],
+            proof[second + 4],
+            proof[second + 5],
+        ]) as usize;
+        assert_eq!(second_len, origin_crypto_sdk::signing::hybrid::Ed448SlhDsa128s::BYTE_SIZE);
+
+        let md = verify_detached_with_archival(
+            &mut payload(b"release-manifest"),
+            &proof,
+            b"release-v0.12.0",
+            TrustPolicy::ArchivalRoot,
+            &pks,
+        )
+        .unwrap();
+        assert_eq!(
+            md.legs,
+            vec![LegVerdict::Ed25519Falcon1024, LegVerdict::Ed448SlhDsa128s]
+        );
+        assert_eq!(md.legs[1].suite_id(), 0x0507);
+
+        let info = inspect(&proof).unwrap();
+        assert_eq!(
+            info.signature_suites,
+            vec![SUITE_ED25519_FALCON1024, SUITE_ED448_SLH_DSA_128S]
+        );
+    }
+
+    #[test]
+    fn zero_lattice_leg_refuses_nonexact_length() {
+        let id = identity();
+        let ed_sk = ed448_test_key(0x52);
+        let (slh_pk, slh_sk) = slhdsa::generate_keypair_128s_from_seed(&[0x53u8; 32]).unwrap();
+        let pks = SealedSenderKeys::from_identity(&id).with_archival(
+            ArchivalVerifierKey::Ed448Slh128s(ed_sk.verifying_key(), slh_pk),
+        );
+        let mut proof = sign_detached_archival(
+            &mut payload(b"x"),
+            &id,
+            Some(ArchivalSignerKey::Ed448Slh128s(&ed_sk, &slh_sk)),
+            b"",
+            false,
+        )
+        .unwrap();
+        let first_len = u32::from_be_bytes([proof[10], proof[11], proof[12], proof[13]]) as usize;
+        let second = 8 + 6 + first_len;
+        let sig_start = second + 6;
+        let sig_end = sig_start + origin_crypto_sdk::signing::hybrid::Ed448SlhDsa128s::BYTE_SIZE;
+        proof[second + 2..second + 6].copy_from_slice(
+            &((origin_crypto_sdk::signing::hybrid::Ed448SlhDsa128s::BYTE_SIZE - 1) as u32)
+                .to_be_bytes(),
+        );
+        proof.splice(sig_end - 1..sig_end, []);
+        let err = verify_detached_with_archival(
+            &mut payload(b"x"),
+            &proof,
+            b"",
+            TrustPolicy::ArchivalRoot,
+            &pks,
+        )
+        .unwrap_err();
+        assert_eq!(err, EnvelopeError::AuthenticationFailed);
     }
 
     #[test]

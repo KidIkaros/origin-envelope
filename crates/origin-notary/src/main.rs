@@ -44,6 +44,9 @@ enum Cmd {
         /// (default: "notarized <UTC date>").
         #[arg(short, long)]
         context: Option<String>,
+        /// Archival leg: slh128f (legacy) | ed448-slh128s (zero-lattice root).
+        #[arg(long, default_value = "slh128f", value_parser = ["slh128f", "ed448-slh128s"])]
+        archival: String,
         /// Output stem: writes <stem>.manifest.json, <stem>.checkpoint.json,
         /// <stem>.proof, and a public-key bundle at <stem>.pubkey.json.
         #[arg(short, long, default_value = "checkpoint")]
@@ -91,6 +94,9 @@ enum Cmd {
         /// Human-readable context bound into the proof (e.g. "contracts-2026").
         #[arg(short, long, default_value = "")]
         context: String,
+        /// Archival leg: slh128f (legacy) | ed448-slh128s (zero-lattice root).
+        #[arg(long, default_value = "slh128f", value_parser = ["slh128f", "ed448-slh128s"])]
+        archival: String,
         /// Output stem: writes <stem>.checkpoint.json + <stem>.proof (armored).
         #[arg(short, long, default_value = "checkpoint")]
         out: PathBuf,
@@ -192,11 +198,12 @@ fn main() {
 
 fn run(cmd: Cmd) -> Result<(), String> {
     match cmd {
-        Cmd::Notarize { paths, key, passphrase_file, context, out, receipts } => cmd_notarize(
+        Cmd::Notarize { paths, key, passphrase_file, context, archival, out, receipts } => cmd_notarize(
             &paths,
             &key,
             passphrase_file.as_deref(),
             context.as_deref(),
+            &archival,
             &out,
             &receipts,
         ),
@@ -204,8 +211,8 @@ fn run(cmd: Cmd) -> Result<(), String> {
             cmd_keygen(&out, &tier, passphrase_file.as_deref())
         }
         Cmd::Record { paths, out } => cmd_record(&paths, &out),
-        Cmd::Seal { manifest, key, passphrase_file, context, out } => {
-            cmd_seal(&manifest, &key, passphrase_file.as_deref(), &context, &out)
+        Cmd::Seal { manifest, key, passphrase_file, context, archival, out } => {
+            cmd_seal(&manifest, &key, passphrase_file.as_deref(), &context, &archival, &out)
         }
         Cmd::Verify { manifest, checkpoint, proof, key, passphrase_file, pubkey, files } => {
             cmd_verify(
@@ -298,6 +305,7 @@ fn cmd_notarize(
     key: &Path,
     passphrase_file: Option<&Path>,
     context: Option<&str>,
+    archival: &str,
     out_stem: &Path,
     receipts: &[String],
 ) -> Result<(), String> {
@@ -320,7 +328,14 @@ fn cmd_notarize(
     fs::write(&manifest_path, &manifest_json)
         .map_err(|e| format!("cannot write {}: {e}", manifest_path.display()))?;
 
-    let sealed = core::seal_checkpoint(&files, &seed, &context)?;
+    let mode = core::NotaryArchivalMode::parse(archival)?;
+    let sealed = match mode {
+        core::NotaryArchivalMode::Slh128f => core::seal_checkpoint(&files, &seed, &context)?,
+        core::NotaryArchivalMode::Ed448Slh128s => {
+            let mut rng = rand::thread_rng();
+            core::seal_checkpoint_zero_lattice_hedged(&files, &seed, &context, &mut rng)?
+        }
+    };
     let cp_path = {
         let mut os = out_stem.as_os_str().to_owned();
         os.push(".checkpoint.json");
@@ -382,13 +397,21 @@ fn cmd_seal(
     key: &Path,
     passphrase_file: Option<&Path>,
     context: &str,
+    archival: &str,
     out_stem: &Path,
 ) -> Result<(), String> {
     warn_if_legacy(key);
     let text = fs::read_to_string(manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
     let files = core::manifest_from_json(&text)?;
     let seed = load_seed_interactive(key, passphrase_file)?;
-    let sealed = core::seal_checkpoint(&files, &seed, context)?;
+    let mode = core::NotaryArchivalMode::parse(archival)?;
+    let sealed = match mode {
+        core::NotaryArchivalMode::Slh128f => core::seal_checkpoint(&files, &seed, context)?,
+        core::NotaryArchivalMode::Ed448Slh128s => {
+            let mut rng = rand::thread_rng();
+            core::seal_checkpoint_zero_lattice_hedged(&files, &seed, context, &mut rng)?
+        }
+    };
 
     let cp_path = {
         let mut os = out_stem.as_os_str().to_owned();

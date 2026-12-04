@@ -710,6 +710,9 @@ enum NotaryCmd {
         passphrase_file: Option<PathBuf>,
         #[arg(short, long)]
         context: Option<String>,
+        /// Archival leg: slh128f (legacy) | ed448-slh128s (zero-lattice root).
+        #[arg(long, default_value = "slh128f", value_parser = ["slh128f", "ed448-slh128s"])]
+        archival: String,
         #[arg(short, long, default_value = "checkpoint")]
         out: PathBuf,
         #[arg(long = "receipt")]
@@ -1004,6 +1007,7 @@ fn main() {
                 key,
                 passphrase_file,
                 context,
+                archival,
                 out,
                 receipts,
             } => commands::cmd_notary_notarize(
@@ -1011,6 +1015,7 @@ fn main() {
                 key.as_deref(),
                 passphrase_file.as_deref(),
                 context.as_deref(),
+                &archival,
                 &out,
                 &receipts,
             ),

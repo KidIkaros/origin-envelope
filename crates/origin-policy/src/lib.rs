@@ -25,6 +25,9 @@ pub const SUITE_SIG_FALCON512: u16 = 0x0403;
 pub const SUITE_SIG_SLH_DSA_128F: u16 = 0x0405;
 /// SLH-DSA-SHAKE-128s compact hash-based signature (`AlgorithmId::SlhDsa128s`, 7,856 B).
 pub const SUITE_SIG_SLH_DSA_128S: u16 = 0x0407;
+/// Ed448 + SLH-DSA-SHAKE-128s zero-lattice hybrid signature
+/// (`AlgorithmId::Ed448SlhDsa128s`, fixed 7,970 B).
+pub const SUITE_SIG_ED448_SLH_DSA_128S: u16 = 0x0507;
 
 /// X25519 + sntrup761 hybrid KEM (`kem::hybrid::SUITE_X25519_SNTRUP761`).
 pub const SUITE_KEM_X25519_SNTRUP761: u16 = 0x0001;
@@ -424,6 +427,10 @@ fn classify_sig_suite(
         SUITE_SIG_SLH_DSA_128F | SUITE_SIG_SLH_DSA_128S => {
             Ok((&[CryptoFamily::HashBased], EvidenceTier::TierB))
         }
+        SUITE_SIG_ED448_SLH_DSA_128S => Ok((
+            &[CryptoFamily::ClassicalEcc, CryptoFamily::HashBased],
+            EvidenceTier::TierB,
+        )),
         SUITE_SIG_ED25519_FALCON512 | SUITE_SIG_FALCON512 => {
             Err(PolicyViolation::DeprecatedAlgorithm(suite))
         }

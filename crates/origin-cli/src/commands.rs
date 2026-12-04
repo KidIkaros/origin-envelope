@@ -640,6 +640,7 @@ pub fn cmd_notary_notarize(
     key: Option<&Path>,
     passphrase_file: Option<&Path>,
     context: Option<&str>,
+    archival: &str,
     out_stem: &Path,
     receipts: &[String],
 ) -> Result<(), CliError> {
@@ -651,7 +652,17 @@ pub fn cmd_notary_notarize(
     let ctx = context
         .map(str::to_string)
         .unwrap_or_else(|| format!("notarized {}", origin_date_utc()));
-    let sealed = notary_core::seal_checkpoint(&files, &seed, &ctx).map_err(CliError::err)?;
+    let mode = notary_core::NotaryArchivalMode::parse(archival).map_err(CliError::err)?;
+    let sealed = match mode {
+        notary_core::NotaryArchivalMode::Slh128f => {
+            notary_core::seal_checkpoint(&files, &seed, &ctx).map_err(CliError::err)?
+        }
+        notary_core::NotaryArchivalMode::Ed448Slh128s => {
+            let mut rng = rand::thread_rng();
+            notary_core::seal_checkpoint_zero_lattice_hedged(&files, &seed, &ctx, &mut rng)
+                .map_err(CliError::err)?
+        }
+    };
     let manifest_json = notary_core::manifest_to_json(&files);
     let pubkey_json = notary_core::pubkey_bundle_json(&seed).map_err(CliError::err)?;
 

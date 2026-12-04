@@ -21,17 +21,24 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use blake3::Hasher as Blake3;
-use origin_crypto_sdk::pqc::slhdsa;
+use origin_crypto_sdk::pqc::{ed448, slhdsa};
 use origin_crypto_sdk::prelude::MemoryTier;
 use sha3::{Digest, Sha3_256};
 
-use origin_envelope::{SigningIdentity, SignerPublicKeys, TrustPolicy};
+use origin_envelope::{
+    sign_detached_archival_hedged, verify_detached_with_archival,
+    ArchivalSignerKey, ArchivalVerifierKey, SealedSenderKeys, SigningIdentity, TrustPolicy,
+};
 
 pub const SLH_DERIVATION_DOMAIN: &[u8] = b"origin-notary-slh-v1";
+pub const ED448_DERIVATION_DOMAIN: &[u8] = b"origin-notary-ed448-zero-lattice-v1";
+pub const SLH128S_DERIVATION_DOMAIN: &[u8] = b"origin-notary-slh128s-zero-lattice-v1";
 pub const MANIFEST_FORMAT: &str = "origin-notary-manifest-v1";
 pub const CHECKPOINT_FORMAT: &str = "origin-notary-checkpoint-v1";
 pub const PUBKEY_FORMAT: &str = "origin-notary-pubkey-v1";
 pub const RECEIPT_FORMAT: &str = "origin-notary-receipt-v1";
+pub const RELEASE_MANIFEST_FORMAT: &str = "origin-release-manifest-v1";
+pub const RELEASE_ROOT_FINGERPRINT_DOMAIN: &[u8] = b"origin-release-root-fingerprint-v1";
 pub const NOTARY_DOMAIN: &str = "origin-notary";
 pub const PASSPHRASE_ENV: &str = "ORIGIN_NOTARY_PASSPHRASE";
 
@@ -348,6 +355,92 @@ pub fn slh_keypair_from(
     slhdsa::generate_keypair_from_seed(&sub).map_err(|e| format!("SLH-DSA keygen: {e:?}"))
 }
 
+fn derive_bytes_57(domain: &[u8], seed: &[u8; 32]) -> [u8; 57] {
+    let mut h = Blake3::new();
+    h.update(domain);
+    h.update(seed);
+    let mut out = [0u8; 57];
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+/// Deterministically derive the Ed448 half of the zero-lattice release/notary root.
+pub fn ed448_keypair_from(seed: &[u8; 32]) -> Result<(ed448::VerifyingKey, ed448::SigningKey), String> {
+    let raw = derive_bytes_57(ED448_DERIVATION_DOMAIN, seed);
+    let sk = ed448::SigningKey::from_bytes(&raw).map_err(|e| format!("Ed448 keygen: {e:?}"))?;
+    Ok((sk.verifying_key(), sk))
+}
+
+/// Deterministically derive the compact SLH-DSA-128s half of the zero-lattice root.
+pub fn slh128s_keypair_from(
+    seed: &[u8; 32],
+) -> Result<(slhdsa::SlhDsa128sPublicKey, slhdsa::SlhDsa128sPrivateKey), String> {
+    let mut h = Blake3::new();
+    h.update(SLH128S_DERIVATION_DOMAIN);
+    h.update(seed);
+    let sub = *h.finalize().as_bytes();
+    slhdsa::generate_keypair_128s_from_seed(&sub).map_err(|e| format!("SLH-DSA-128s keygen: {e:?}"))
+}
+
+/// Complete public key set for notary verification. Legacy bundles carry only
+/// the SLH-DSA-128f key; current bundles also carry both zero-lattice keys.
+#[derive(Debug, Clone)]
+pub struct NotaryPublicKeys {
+    pub ed25519_pk: [u8; 32],
+    pub falcon_pk: Vec<u8>,
+    pub slh_dsa_pk: slhdsa::SlhDsaPublicKey,
+    pub ed448_pk: Option<ed448::VerifyingKey>,
+    pub slh_dsa_128s_pk: Option<slhdsa::SlhDsa128sPublicKey>,
+}
+
+impl NotaryPublicKeys {
+    /// Select the archival verifier matching the suites actually present in a proof.
+    pub fn sender_keys_for_suites(&self, suites: &[u16]) -> Result<SealedSenderKeys, String> {
+        let archival_pk = if suites.contains(&origin_envelope::SUITE_ED448_SLH_DSA_128S) {
+            let ed = self.ed448_pk.clone().ok_or("pubkey bundle missing ed448_pk")?;
+            let slh = self
+                .slh_dsa_128s_pk
+                .clone()
+                .ok_or("pubkey bundle missing slh_dsa_128s_pk")?;
+            Some(ArchivalVerifierKey::Ed448Slh128s(ed, slh))
+        } else if suites.contains(&origin_envelope::SUITE_SLH_DSA) {
+            Some(ArchivalVerifierKey::Slh128f(self.slh_dsa_pk.clone()))
+        } else if suites.contains(&origin_envelope::SUITE_SLH_DSA_128S) {
+            let slh = self
+                .slh_dsa_128s_pk
+                .clone()
+                .ok_or("pubkey bundle missing slh_dsa_128s_pk")?;
+            Some(ArchivalVerifierKey::Slh128s(slh))
+        } else {
+            None
+        };
+        Ok(SealedSenderKeys {
+            ed25519_pk: self.ed25519_pk,
+            falcon_pk: self.falcon_pk.clone(),
+            archival_pk,
+        })
+    }
+}
+
+/// Archival proof leg selected for newly sealed checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotaryArchivalMode {
+    /// Legacy SLH-DSA-128f third family (the historical notary format).
+    Slh128f,
+    /// Ratified zero-lattice Ed448+SLH-DSA-128s archival leg.
+    Ed448Slh128s,
+}
+
+impl NotaryArchivalMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "slh128f" => Ok(Self::Slh128f),
+            "ed448-slh128s" => Ok(Self::Ed448Slh128s),
+            other => Err(format!("unknown archival mode '{other}' (slh128f | ed448-slh128s)")),
+        }
+    }
+}
+
 /// The identity derivation domain used for all notary keys.
 pub const fn signing_domain() -> &'static str {
     NOTARY_DOMAIN
@@ -358,11 +451,15 @@ pub fn pubkey_bundle_json(seed: &[u8; 32]) -> Result<String, String> {
     let identity = SigningIdentity::from_seed(seed, signing_domain())
         .map_err(|e| format!("identity: {e}"))?;
     let (slh_pk, _sk) = slh_keypair_from(seed)?;
+    let (ed448_pk, _ed_sk) = ed448_keypair_from(seed)?;
+    let (slh128s_pk, _slh128s_sk) = slh128s_keypair_from(seed)?;
     Ok(format!(
-        "{{\"format\":\"{PUBKEY_FORMAT}\",\"domain\":\"{NOTARY_DOMAIN}\",\"ed25519_pk\":\"{}\",\"falcon1024_pk\":\"{}\",\"slh_dsa_pk\":\"{}\"}}",
+        "{{\"format\":\"{PUBKEY_FORMAT}\",\"domain\":\"{NOTARY_DOMAIN}\",\"ed25519_pk\":\"{}\",\"falcon1024_pk\":\"{}\",\"slh_dsa_pk\":\"{}\",\"ed448_pk\":\"{}\",\"slh_dsa_128s_pk\":\"{}\"}}",
         hex::encode(identity.ed25519_pk()),
         hex::encode(identity.falcon_pk()),
         hex::encode(slh_pk.as_bytes()),
+        hex::encode(ed448_pk.to_bytes()),
+        hex::encode(slh128s_pk.as_bytes()),
     ))
 }
 
@@ -373,14 +470,22 @@ pub fn load_signer_pks(
     key: Option<&Path>,
     passphrase_file: Option<&Path>,
     pubkey: Option<&Path>,
-) -> Result<SignerPublicKeys, String> {
+) -> Result<NotaryPublicKeys, String> {
     match (key, pubkey) {
         (Some(k), None) => {
             let seed = load_seed_from_file(k, passphrase_file)?;
             let identity = SigningIdentity::from_seed(&seed, signing_domain())
                 .map_err(|e| format!("identity: {e}"))?;
             let (slh_pk, _sk) = slh_keypair_from(&seed)?;
-            Ok(SignerPublicKeys::from_identity(&identity).with_slh_pk(slh_pk))
+            let (ed448_pk, _ed_sk) = ed448_keypair_from(&seed)?;
+            let (slh128s_pk, _slh128s_sk) = slh128s_keypair_from(&seed)?;
+            Ok(NotaryPublicKeys {
+                ed25519_pk: identity.ed25519_pk(),
+                falcon_pk: identity.falcon_pk(),
+                slh_dsa_pk: slh_pk,
+                ed448_pk: Some(ed448_pk),
+                slh_dsa_128s_pk: Some(slh128s_pk),
+            })
         }
         (None, Some(p)) => {
             let text = fs::read_to_string(p).map_err(|e| format!("cannot read pubkey bundle: {e}"))?;
@@ -390,7 +495,7 @@ pub fn load_signer_pks(
     }
 }
 
-pub fn parse_pubkey_bundle(text: &str) -> Result<SignerPublicKeys, String> {
+pub fn parse_pubkey_bundle(text: &str) -> Result<NotaryPublicKeys, String> {
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("pubkey bundle is not valid JSON: {e}"))?;
     if v["format"] != PUBKEY_FORMAT {
@@ -405,12 +510,196 @@ pub fn parse_pubkey_bundle(text: &str) -> Result<SignerPublicKeys, String> {
         .map_err(|_| "slh_dsa_pk is not hex")?;
     let slh_pk =
         slhdsa::SlhDsaPublicKey::from_bytes(&slh).map_err(|_| "slh_dsa_pk is invalid")?;
-    Ok(SignerPublicKeys { ed25519_pk: ed_pk, falcon_pk: falcon, slh_pk: Some(slh_pk) })
+
+    let ed448_pk = match v["ed448_pk"].as_str() {
+        Some(hex_pk) => {
+            let raw = hex::decode(hex_pk).map_err(|_| "ed448_pk is not hex")?;
+            let raw: [u8; 57] = raw.try_into().map_err(|_| "ed448_pk is not 57 bytes")?;
+            Some(ed448::VerifyingKey::from_bytes(&raw).map_err(|_| "ed448_pk is invalid")?)
+        }
+        None => None,
+    };
+    let slh128s_pk = match v["slh_dsa_128s_pk"].as_str() {
+        Some(hex_pk) => {
+            let raw = hex::decode(hex_pk).map_err(|_| "slh_dsa_128s_pk is not hex")?;
+            Some(slhdsa::SlhDsa128sPublicKey::from_bytes(&raw).map_err(|_| "slh_dsa_128s_pk is invalid")?)
+        }
+        None => None,
+    };
+    Ok(NotaryPublicKeys {
+        ed25519_pk: ed_pk,
+        falcon_pk: falcon,
+        slh_dsa_pk: slh_pk,
+        ed448_pk,
+        slh_dsa_128s_pk: slh128s_pk,
+    })
 }
 
 /// Canonical bytes of a bundle for pinning comparison: trimmed text.
 pub fn bundle_text_for_pinning(text: &str) -> String {
     text.trim().to_string()
+}
+
+// ── Canonical release manifests ─────────────────────────────────────────
+
+/// One release artifact entry. Names are flat, portable archive member names:
+/// relative UTF-8 paths using `/`, with no empty segments, `.`/`..`, or `\\`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseArtifact {
+    pub name: String,
+    pub size: u64,
+    pub sha3: [u8; 32],
+    pub blake3: [u8; 32],
+}
+
+/// Canonical release manifest signed by the offline release root.
+///
+/// Canonicalization rules are part of the wire contract: no whitespace, fixed
+/// object key order, artifacts sorted by byte-wise name order, lowercase hex
+/// digests, and no duplicate artifact names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseManifest {
+    pub project: String,
+    pub version: String,
+    pub tag: String,
+    pub released_at_utc: String,
+    pub root_key_fingerprint: String,
+    pub artifacts: Vec<ReleaseArtifact>,
+}
+
+/// Domain-separated fingerprint of the hybrid release root public keys.
+pub fn release_root_fingerprint(
+    ed448_pk: &ed448::VerifyingKey,
+    slh_pk: &slhdsa::SlhDsa128sPublicKey,
+) -> String {
+    let mut h = Blake3::new();
+    h.update(RELEASE_ROOT_FINGERPRINT_DOMAIN);
+    h.update(&ed448_pk.to_bytes());
+    h.update(slh_pk.as_bytes());
+    hex::encode(h.finalize().as_bytes())
+}
+
+fn valid_release_artifact_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains('\\')
+        && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn validate_release_manifest(manifest: &ReleaseManifest) -> Result<(), String> {
+    if manifest.project.is_empty()
+        || manifest.version.is_empty()
+        || manifest.tag.is_empty()
+        || manifest.released_at_utc.is_empty()
+    {
+        return Err("release manifest metadata fields must be non-empty".into());
+    }
+    if manifest.root_key_fingerprint.len() != 64
+        || !manifest
+            .root_key_fingerprint
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("root_key_fingerprint must be 64 lowercase hex characters".into());
+    }
+    let fp = hex::decode(&manifest.root_key_fingerprint)
+        .map_err(|_| "root_key_fingerprint is not hex")?;
+    if fp.len() != 32 {
+        return Err("root_key_fingerprint is not 32 bytes".into());
+    }
+    if manifest.artifacts.is_empty() {
+        return Err("release manifest must contain at least one artifact".into());
+    }
+    let mut previous: Option<&str> = None;
+    for artifact in &manifest.artifacts {
+        if !valid_release_artifact_name(&artifact.name) {
+            return Err(format!("invalid release artifact name '{}'", artifact.name));
+        }
+        if let Some(prev) = previous {
+            if artifact.name.as_str() == prev {
+                return Err(format!("duplicate release artifact '{}'", artifact.name));
+            }
+            if artifact.name.as_str() < prev {
+                return Err("release artifacts are not in canonical sorted order".into());
+            }
+        }
+        previous = Some(&artifact.name);
+    }
+    Ok(())
+}
+
+/// Serialize a release manifest in canonical frozen form.
+pub fn release_manifest_to_json(manifest: &ReleaseManifest) -> Result<String, String> {
+    validate_release_manifest(manifest)?;
+    let mut s = String::from("{\"format\":\"");
+    s.push_str(RELEASE_MANIFEST_FORMAT);
+    let _ = write!(
+        s,
+        "\",\"project\":{},\"version\":{},\"tag\":{},\"released_at_utc\":{},\"root_key_fingerprint\":{},\"artifacts\":[",
+        json_str(&manifest.project),
+        json_str(&manifest.version),
+        json_str(&manifest.tag),
+        json_str(&manifest.released_at_utc),
+        json_str(&manifest.root_key_fingerprint),
+    );
+    for (i, artifact) in manifest.artifacts.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(
+            s,
+            "{{\"name\":{},\"size\":{},\"sha3_256\":\"{}\",\"blake3\":\"{}\"}}",
+            json_str(&artifact.name),
+            artifact.size,
+            hex::encode(artifact.sha3),
+            hex::encode(artifact.blake3),
+        );
+    }
+    s.push_str("]}");
+    Ok(s)
+}
+
+/// Parse and validate a canonical release manifest. Input must already be in
+/// canonical byte form; semantically equivalent but reserialized JSON is refused.
+pub fn release_manifest_from_json(text: &str) -> Result<ReleaseManifest, String> {
+    let v: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("release manifest is not valid JSON: {e}"))?;
+    if v["format"] != RELEASE_MANIFEST_FORMAT {
+        return Err("release manifest format tag mismatch".into());
+    }
+    let artifacts = v["artifacts"]
+        .as_array()
+        .ok_or("release manifest missing artifacts array")?
+        .iter()
+        .map(|f| {
+            Ok(ReleaseArtifact {
+                name: f["name"].as_str().ok_or("artifact missing name")?.to_string(),
+                size: f["size"].as_u64().ok_or("artifact missing size")?,
+                sha3: hex_decode32(f["sha3_256"].as_str().ok_or("artifact missing sha3_256")?, "sha3_256")?,
+                blake3: hex_decode32(f["blake3"].as_str().ok_or("artifact missing blake3")?, "blake3")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let manifest = ReleaseManifest {
+        project: v["project"].as_str().ok_or("release manifest missing project")?.to_string(),
+        version: v["version"].as_str().ok_or("release manifest missing version")?.to_string(),
+        tag: v["tag"].as_str().ok_or("release manifest missing tag")?.to_string(),
+        released_at_utc: v["released_at_utc"]
+            .as_str()
+            .ok_or("release manifest missing released_at_utc")?
+            .to_string(),
+        root_key_fingerprint: v["root_key_fingerprint"]
+            .as_str()
+            .ok_or("release manifest missing root_key_fingerprint")?
+            .to_string(),
+        artifacts,
+    };
+    let canonical = release_manifest_to_json(&manifest)?;
+    if canonical != text {
+        return Err("release manifest is not in canonical byte form".into());
+    }
+    Ok(manifest)
 }
 
 // ── Sealing ──────────────────────────────────────────────────────────────
@@ -483,13 +772,71 @@ pub fn seal_checkpoint(
     seal_checkpoint_with_ts(files, seed, context, &ts)
 }
 
+/// Seal a checkpoint with the ratified zero-lattice archival leg using hedged signing.
+/// This is the release-signing/root-artifact path; legacy `seal_checkpoint` remains
+/// byte-compatible with existing SLH-DSA-128f checkpoints.
+#[cfg(feature = "fs")]
+pub fn seal_checkpoint_zero_lattice_hedged<R: rand::RngCore + rand::CryptoRng>(
+    files: &BTreeMap<String, FileEntry>,
+    seed: &[u8; 32],
+    context: &str,
+    rng: &mut R,
+) -> Result<SealedCheckpoint, String> {
+    let ts = chrono::Utc::now().to_rfc3339();
+    seal_checkpoint_zero_lattice_hedged_with_ts(files, seed, context, &ts, rng)
+}
+
+/// Pure/WASM-safe timestamped variant of [`seal_checkpoint_zero_lattice_hedged`].
+pub fn seal_checkpoint_zero_lattice_hedged_with_ts<R: rand::RngCore + rand::CryptoRng>(
+    files: &BTreeMap<String, FileEntry>,
+    seed: &[u8; 32],
+    context: &str,
+    sealed_at_utc: &str,
+    rng: &mut R,
+) -> Result<SealedCheckpoint, String> {
+    let root = merkle_root(files)?;
+    let identity = SigningIdentity::from_seed(seed, signing_domain())
+        .map_err(|e| format!("identity: {e}"))?;
+    let (_ed_pk, ed_sk) = ed448_keypair_from(seed)?;
+    let (_slh_pk, slh_sk) = slh128s_keypair_from(seed)?;
+
+    let checkpoint = format!(
+        "{{\"format\":\"{}\",\"files\":{},\"root_sha3_256\":\"{}\",\"root_blake3\":\"{}\",\"context\":{},\"sealed_at_utc\":{}}}",
+        CHECKPOINT_FORMAT,
+        files.len(),
+        hex::encode(root.sha3),
+        hex::encode(root.blake),
+        json_str(context),
+        json_str(sealed_at_utc),
+    );
+
+    let proof = sign_detached_archival_hedged(
+        &mut checkpoint.as_bytes(),
+        &identity,
+        Some(ArchivalSignerKey::Ed448Slh128s(&ed_sk, &slh_sk)),
+        context.as_bytes(),
+        true,
+        rng,
+    )
+    .map_err(|e| format!("seal: {e}"))?;
+
+    Ok(SealedCheckpoint {
+        checkpoint_json: checkpoint,
+        proof_armored: String::from_utf8(proof).expect("armor is ASCII"),
+        root_sha3_hex: hex::encode(root.sha3),
+        root_blake3_hex: hex::encode(root.blake),
+        files: files.len(),
+        sealed_at_utc: sealed_at_utc.to_string(),
+    })
+}
+
 /// Verify a checkpoint + armored proof against a manifest. Context is
 /// recovered from the checkpoint itself.
 pub fn verify_checkpoint(
     manifest: &BTreeMap<String, FileEntry>,
     checkpoint_json: &str,
     proof_armored: &str,
-    pks: &SignerPublicKeys,
+    pks: &NotaryPublicKeys,
 ) -> Result<CheckpointVerdict, String> {
     let v: serde_json::Value = serde_json::from_str(checkpoint_json)
         .map_err(|e| format!("checkpoint is not valid JSON: {e}"))?;
@@ -497,12 +844,15 @@ pub fn verify_checkpoint(
         return Err("checkpoint format tag mismatch".into());
     }
     let ctx = v["context"].as_str().unwrap_or("").to_string();
-    let md = origin_envelope::verify_detached(
+    let info = origin_envelope::inspect(proof_armored.as_bytes())
+        .map_err(|e| format!("proof is structurally invalid: {e}"))?;
+    let sender_keys = pks.sender_keys_for_suites(&info.signature_suites)?;
+    let md = verify_detached_with_archival(
         &mut checkpoint_json.as_bytes(),
         proof_armored.as_bytes(),
         ctx.as_bytes(),
         TrustPolicy::ArchivalRoot,
-        pks,
+        &sender_keys,
     )
     .map_err(|e| format!("PROOF DOES NOT VERIFY: {e}"))?;
 
@@ -683,12 +1033,15 @@ pub fn verify_receipt(
 
     // 4. Verify the envelope proof over the checkpoint bytes.
     let proof_str = v["proof"].as_str().ok_or("receipt missing proof")?;
-    let md = origin_envelope::verify_detached(
+    let info = origin_envelope::inspect(proof_str.as_bytes())
+        .map_err(|e| format!("embedded proof is structurally invalid: {e}"))?;
+    let sender_keys = pks.sender_keys_for_suites(&info.signature_suites)?;
+    let md = verify_detached_with_archival(
         &mut cp_str.as_bytes(),
         proof_str.as_bytes(),
         cp["context"].as_str().unwrap_or("").as_bytes(),
         TrustPolicy::ArchivalRoot,
-        &pks,
+        &sender_keys,
     )
     .map_err(|e| format!("EMBEDDED PROOF DOES NOT VERIFY: {e}"))?;
 
@@ -816,6 +1169,73 @@ mod tests {
         let err = verify_checkpoint(&other, &sealed.checkpoint_json, &sealed.proof_armored, &pks)
             .unwrap_err();
         assert!(err.contains("MERKLE ROOT MISMATCH"), "{err}");
+    }
+
+    #[test]
+    fn release_manifest_canonical_golden_vector() {
+        let manifest = ReleaseManifest {
+            project: "origin-crypto-sdk".into(),
+            version: "0.12.0".into(),
+            tag: "v0.12.0".into(),
+            released_at_utc: "2026-12-04T00:00:00Z".into(),
+            root_key_fingerprint: hex::encode([0x11u8; 32]),
+            artifacts: vec![
+                ReleaseArtifact {
+                    name: "SHA256SUMS".into(),
+                    size: 1234,
+                    sha3: [0x22u8; 32],
+                    blake3: [0x33u8; 32],
+                },
+                ReleaseArtifact {
+                    name: "origin-crypto-sdk-v0.12.0.tar.gz".into(),
+                    size: 567890,
+                    sha3: [0x44u8; 32],
+                    blake3: [0x55u8; 32],
+                },
+            ],
+        };
+        let json = release_manifest_to_json(&manifest).unwrap();
+        let expected = concat!(
+            r#"{"format":"origin-release-manifest-v1","project":"origin-crypto-sdk","#,
+            r#""version":"0.12.0","tag":"v0.12.0","released_at_utc":"2026-12-04T00:00:00Z","#,
+            r#""root_key_fingerprint":"1111111111111111111111111111111111111111111111111111111111111111","#,
+            r#""artifacts":[{"name":"SHA256SUMS","size":1234,"#,
+            r#""sha3_256":"2222222222222222222222222222222222222222222222222222222222222222","#,
+            r#""blake3":"3333333333333333333333333333333333333333333333333333333333333333"},"#,
+            r#"{"name":"origin-crypto-sdk-v0.12.0.tar.gz","size":567890,"#,
+            r#""sha3_256":"4444444444444444444444444444444444444444444444444444444444444444","#,
+            r#""blake3":"5555555555555555555555555555555555555555555555555555555555555555"}]}"#
+        );
+        assert_eq!(json, expected);
+        assert_eq!(release_manifest_from_json(expected).unwrap(), manifest);
+
+        let mut reordered = manifest.clone();
+        reordered.artifacts.reverse();
+        assert!(release_manifest_to_json(&reordered).is_err());
+        assert!(release_manifest_from_json(&format!(" {expected}")).is_err());
+    }
+
+    #[test]
+    #[ignore = "debug-profile SLH-DSA-128s signing is minutes-scale; run explicitly before ceremony changes"]
+    fn zero_lattice_checkpoint_roundtrip_and_bundle_selection() {
+        use rand::SeedableRng;
+        let files = sample(3);
+        let mut rng = rand::rngs::StdRng::from_seed([0x71u8; 32]);
+        let sealed = seal_checkpoint_zero_lattice_hedged_with_ts(
+            &files,
+            &test_seed(),
+            "release-zero-lattice-test",
+            "2026-12-04T00:00:00+00:00",
+            &mut rng,
+        )
+        .unwrap();
+        let bundle = pubkey_bundle_json(&test_seed()).unwrap();
+        assert!(bundle.contains("\"ed448_pk\""));
+        assert!(bundle.contains("\"slh_dsa_128s_pk\""));
+        let pks = parse_pubkey_bundle(&bundle).unwrap();
+        let cv = verify_checkpoint(&files, &sealed.checkpoint_json, &sealed.proof_armored, &pks).unwrap();
+        assert_eq!(cv.legs.len(), 2);
+        assert!(cv.legs.iter().any(|l| l.contains("Ed448+SLH-DSA-SHAKE-128s")), "legs: {:?}", cv.legs);
     }
 
     #[test]
