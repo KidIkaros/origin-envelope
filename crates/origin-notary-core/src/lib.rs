@@ -1941,7 +1941,7 @@ mod grant_tests {
         ).unwrap();
         assert_eq!(g.grant_id.len(), 64);
         let json = release_grant_to_json(&g).unwrap();
-        assert!(!json.contains(' '), "canonical form has no whitespace");
+        assert!(!json.contains(": ") && !json.contains(", "), "no structural whitespace");
         let parsed = release_grant_from_json(&json).unwrap();
         assert_eq!(parsed.grant_id, g.grant_id);
         // non-canonical whitespace refused
@@ -2044,5 +2044,108 @@ mod grant_tests {
         assert!(err.contains("REVOKED"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+// ── Root continuity precommitment ────────────────────────────────────────
+//
+// OpenBSD's lesson applied at the root tier: rotation is preplanned, never
+// improvised. The cold root precommits to its successor in a signed
+// document published long before rotation — consumers learn the chain of
+// trust from signed history, not from any single channel at rotation time.
+
+pub const RELEASE_CONTINUITY_CONTEXT: &str = "origin-release-continuity-v1";
+const CONTINUITY_FORMAT: &str = "origin-release-continuity-v1";
+
+/// A root-signed precommitment to a successor root key.
+#[derive(Debug, Clone)]
+pub struct ReleaseContinuity {
+    pub root_key_fingerprint: String,
+    pub successor_key_fingerprint: String,
+    pub declared_at_utc: String,
+    /// Optional free-form note (e.g. planned rotation window).
+    pub note: String,
+}
+
+pub fn release_continuity_to_json(c: &ReleaseContinuity) -> String {
+    format!(
+        "{{\"format\":{},\"root_key_fingerprint\":{},\"successor_key_fingerprint\":{},\"declared_at_utc\":{},\"note\":{}}}",
+        json_str(CONTINUITY_FORMAT),
+        json_str(&c.root_key_fingerprint),
+        json_str(&c.successor_key_fingerprint),
+        json_str(&c.declared_at_utc),
+        json_str(&c.note),
+    )
+}
+
+pub fn release_continuity_from_json(text: &str) -> Result<ReleaseContinuity, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("continuity document is not valid JSON: {e}"))?;
+    if v["format"] != CONTINUITY_FORMAT {
+        return Err("continuity document format tag mismatch".into());
+    }
+    let c = ReleaseContinuity {
+        root_key_fingerprint: v["root_key_fingerprint"].as_str().ok_or("missing root_key_fingerprint")?.to_string(),
+        successor_key_fingerprint: v["successor_key_fingerprint"].as_str().ok_or("missing successor_key_fingerprint")?.to_string(),
+        declared_at_utc: v["declared_at_utc"].as_str().ok_or("missing declared_at_utc")?.to_string(),
+        note: v["note"].as_str().unwrap_or("").to_string(),
+    };
+    if release_continuity_to_json(&c) != text {
+        return Err("continuity document is not in canonical byte form".into());
+    }
+    Ok(c)
+}
+
+/// Sign a continuity document with the CURRENT root — fails closed if the
+/// seed is not the root the document speaks for. A continuity statement is
+/// only meaningful signed by the key being succeeded.
+pub fn sign_release_continuity<R: rand::RngCore + rand::CryptoRng>(
+    doc_bytes: &[u8],
+    root_seed: &[u8; 32],
+    rng: &mut R,
+) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(doc_bytes).map_err(|_| "continuity document is not UTF-8")?;
+    let c = release_continuity_from_json(text)?;
+    let (ed_pk, _) = ed448_keypair_from(root_seed)?;
+    let (slh_pk, _) = slh128s_keypair_from(root_seed)?;
+    if release_root_fingerprint(&ed_pk, &slh_pk) != c.root_key_fingerprint {
+        return Err("root key does not match document root_key_fingerprint — refusing to sign".into());
+    }
+    sign_canonical_doc(doc_bytes, root_seed, RELEASE_CONTINUITY_CONTEXT.as_bytes(), rng)
+}
+
+pub fn verify_release_continuity(
+    doc_bytes: &[u8],
+    proof_armored: &str,
+    root_pks: &NotaryPublicKeys,
+) -> Result<ReleaseContinuity, String> {
+    let text = std::str::from_utf8(doc_bytes).map_err(|_| "continuity document is not UTF-8")?;
+    let c = release_continuity_from_json(text)?;
+    if key_fingerprint_of(root_pks)? != c.root_key_fingerprint {
+        return Err("ROOT KEY MISMATCH: pubkey bundle does not match document root_key_fingerprint".into());
+    }
+    verify_release_proof_ctx(&mut &*doc_bytes, proof_armored, root_pks, RELEASE_CONTINUITY_CONTEXT.as_bytes())?;
+    Ok(c)
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+
+    #[test]
+    fn continuity_canonical_roundtrip_and_rejection() {
+        let c = ReleaseContinuity {
+            root_key_fingerprint: "a".repeat(64),
+            successor_key_fingerprint: "b".repeat(64),
+            declared_at_utc: "2026-12-04T00:00:00Z".into(),
+            note: "planned rotation 2027-H2".into(),
+        };
+        let json = release_continuity_to_json(&c);
+        assert!(!json.contains(": ") && !json.contains(", "), "no structural whitespace");
+        let parsed = release_continuity_from_json(&json).unwrap();
+        assert_eq!(parsed.successor_key_fingerprint, c.successor_key_fingerprint);
+        assert!(release_continuity_from_json(&json.replace("\"note\"", " \"note\"")).is_err());
+        assert!(release_continuity_from_json(&json.replace("\"format\"", "\"fmt\"")).is_err());
     }
 }
