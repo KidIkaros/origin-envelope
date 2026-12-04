@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "origin-crypto-sdk"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -1498,6 +1498,7 @@ name = "origin-shield"
 version = "0.4.0"
 dependencies = [
  "base64",
+ "chrono",
  "hex",
  "origin-app",
  "origin-cbom",
