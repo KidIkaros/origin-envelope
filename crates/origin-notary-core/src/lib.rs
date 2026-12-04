@@ -871,8 +871,8 @@ pub fn verify_checkpoint(
     }
     Ok(CheckpointVerdict {
         legs: md.legs.iter().map(|l| l.name().to_string()).collect(),
-        root_sha3_hex: md.sha3_256_hex,
-        root_blake3_hex: md.blake3_hex,
+        root_sha3_hex: hex::encode(root.sha3),
+        root_blake3_hex: hex::encode(root.blake),
         sealed_at_utc: v["sealed_at_utc"].as_str().unwrap_or("?").to_string(),
         files: manifest.len(),
         context: ctx,
@@ -1116,6 +1116,8 @@ mod tests {
             .unwrap();
         assert_eq!(cv.files, 5);
         assert_eq!(cv.legs.len(), 2, "ArchivalRoot requires both families");
+        assert_eq!(cv.root_sha3_hex, sealed.root_sha3_hex);
+        assert_eq!(cv.root_blake3_hex, sealed.root_blake3_hex);
 
         // Receipt path.
         let receipt =
